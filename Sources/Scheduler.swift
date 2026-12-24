@@ -88,8 +88,52 @@ struct MachineScheduler {
   }
 
   func withBudget<T>(_ requested: Int, label: String, _ body: () throws -> T) throws -> T {
+    try withBudget(requested, idle: requested, label: label) { _ in try body() }
+  }
+
+  // A client preparing a plan or waiting for a worker is demand, even when
+  // it does not hold a CPU ticket. Advertise that fact across repositories.
+  func withClient<T>(_ body: () throws -> T) throws -> T {
+    let file = root.item("client-" + String(getpid()) + "-" + UUID().uuidString)
+    let fd = try locked(root.item("mutex.lock")) {
+      let fd = open(file.path, O_CREAT | O_EXCL | O_CLOEXEC | O_RDWR | O_NOFOLLOW, 0o600)
+      guard fd >= 0 else { throw Failure("Cannot announce Codevisor client.") }
+      guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        close(fd)
+        unlink(file.path)
+        throw Failure("Cannot lock client marker.")
+      }
+      return fd
+    }
+    defer {
+      unlink(file.path)
+      close(fd)
+    }
+    return try body()
+  }
+
+  private func hasPeers() throws -> Bool {
+    let prefix = "client-" + String(getpid()) + "-"
+    for name in try FileManager.default.contentsOfDirectory(atPath: root.path)
+    where name.hasPrefix("client-") && !name.hasPrefix(prefix) {
+      let file = root.item(name)
+      let fd = open(file.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+      if fd < 0 {
+        if errno == ENOENT { continue }
+        return true
+      }
+      defer { close(fd) }
+      if flock(fd, LOCK_EX | LOCK_NB) != 0 { return true }
+      unlink(file.path)
+    }
+    return false
+  }
+
+  func withBudget<T>(_ requested: Int, idle: Int, label: String, _ body: (Int) throws -> T) throws
+    -> T
+  {
     let weight = min(capacity, max(1, requested))
-    let job = Job(weight: weight, budget: capacity, pid: getpid(), label: label)
+    var granted = weight
     let ticket =
       String(format: "%020llu", DispatchTime.now().uptimeNanoseconds)
       + "-" + UUID().uuidString
@@ -101,7 +145,6 @@ struct MachineScheduler {
       guard fd >= 0 else { throw Failure("Cannot create scheduler ticket.") }
       do {
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure("Cannot lock ticket.") }
-        try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: json(job))
         return fd
       } catch {
         unlink(url.path)
@@ -122,6 +165,11 @@ struct MachineScheduler {
         let q = try inspect(except: name)
         guard q.used + weight <= q.capacity, q.waiting.first.map({ $0 > name }) ?? true
         else { return false }
+        if idle > weight, q.used == 0, q.waiting.isEmpty, try !hasPeers() {
+          granted = min(q.capacity, idle)
+        }
+        let job = Job(weight: granted, budget: capacity, pid: getpid(), label: label)
+        try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: json(job))
         let active = "live-" + ticket
         guard rename(root.item(name).path, root.item(active).path) == 0 else {
           throw Failure("Cannot activate scheduler ticket.")
@@ -138,9 +186,9 @@ struct MachineScheduler {
       usleep(80_000)
     }
     note(
-      "[peckish] Machine reservation · \(label) · \(weight)/\(capacity) · waited \(timeMS() - waitingAt) ms"
+      "[peckish] Machine reservation · \(label) · \(granted)/\(capacity) · waited \(timeMS() - waitingAt) ms"
     )
     try requireActiveBuild()
-    return try body()
+    return try body(granted)
   }
 }

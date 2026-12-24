@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+enum BuildLocation: String {
+  case auto, local, shared
+}
+
 struct BuildRequest {
   let action: String
   let jobs: Int
@@ -13,8 +17,10 @@ struct BuildRequest {
   var affected = false
   var base = "HEAD"
   var full = false
+  var force = false
   var machineReadable = false
   var testOnly = false
+  var location: BuildLocation = .auto
 
   init(_ args: [String]) throws {
     guard let first = args.first,
@@ -23,6 +29,12 @@ struct BuildRequest {
       throw Failure("Expected build, test, warm, pool, products, plan or codevisor.")
     }
     action = first
+    if let raw = ProcessInfo.processInfo.environment["PECKISH_LOCATION"] {
+      guard let place = BuildLocation(rawValue: raw) else {
+        throw Failure("PECKISH_LOCATION must be auto, local or shared.")
+      }
+      location = place
+    }
     func value(_ name: String, _ fallback: Int, _ range: ClosedRange<Int>) throws -> Int {
       guard let raw = getenv(name) else { return fallback }
       guard let n = Int(String(cString: raw)), range.contains(n) else {
@@ -43,6 +55,13 @@ struct BuildRequest {
     var tests = [String]()
     while let flag = it.next() {
       switch flag {
+      case "--location":
+        guard ["build", "test", "codevisor"].contains(first), let value = it.next(),
+          let place = BuildLocation(rawValue: value)
+        else {
+          throw Failure("Use --location auto, local or shared with build, test or codevisor.")
+        }
+        location = place
       case "--affected":
         guard first == "test" else { throw Failure("Use peckish test --affected.") }
         affected = true
@@ -60,6 +79,9 @@ struct BuildRequest {
           throw Failure("Use --full with codevisor or plan.")
         }
         full = true
+      case "--force":
+        guard first == "codevisor" else { throw Failure("Use --force with codevisor.") }
+        force = true
       case "--tests-only":
         guard first == "codevisor" else { throw Failure("Use --tests-only with codevisor.") }
         testOnly = true
@@ -128,6 +150,9 @@ struct BuildRequest {
       throw Failure("Choose automatic target selection or an explicit test filter.")
     }
     if container != nil || scheme != nil || !tests.isEmpty {
+      guard location != .local else {
+        throw Failure("Xcode uses worktree-specific DerivedData. Use --location auto.")
+      }
       guard !affected, !["plan", "codevisor"].contains(first) else {
         throw Failure("Automatic target selection requires SwiftPM.")
       }
@@ -146,6 +171,45 @@ struct BuildRequest {
   }
 
   var subcommand: String { action == "test" ? "test" : "build" }
+  func useLocal(in package: URL, partial: Bool) throws -> Bool {
+    guard !partial else {
+      if location == .local {
+        throw Failure(
+          "A projected package needs a private worker. Use --full for local Codevisor tests.")
+      }
+      return false
+    }
+    guard location == .auto else { return location == .local }
+    let folder = package.item(".build")
+    var metadata = stat()
+    guard lstat(folder.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR else {
+      return false
+    }
+    let candidates = [
+      folder.item("out/Products/" + configuration.capitalized), folder.item(configuration),
+    ]
+    return candidates.contains { candidate in
+      let bin = candidate.resolvingSymlinksInPath()
+      if action == "codevisor" {
+        guard bin.path.hasPrefix(folder.resolvingSymlinksInPath().path + "/"),
+          let names = try? FileManager.default.contentsOfDirectory(atPath: bin.path)
+        else { return false }
+        return names.contains { name in
+          guard name.hasSuffix(".xctest") else { return false }
+          let binary = bin.item(name).item("Contents/MacOS").item(String(name.dropLast(7)))
+          var product = stat()
+          return lstat(binary.path, &product) == 0 && product.st_mode & S_IFMT == S_IFREG
+            && product.st_mode & 0o111 != 0 && product.st_size > 0
+        }
+      }
+      return bin.path.hasPrefix(folder.resolvingSymlinksInPath().path + "/")
+        && (try? FileManager.default.contentsOfDirectory(atPath: bin.path).contains {
+          $0.hasSuffix(".xctest") || $0.hasSuffix(".swiftmodule") || $0 == "Modules"
+            || $0.hasSuffix(".build")
+            || FileManager.default.isExecutableFile(atPath: bin.item($0).path)
+        }) == true
+    }
+  }
   func arguments(_ caching: [String]) -> [String] {
     var options = [
       "swift", subcommand, "-c", configuration, "-j", String(jobs), "--disable-index-store",
@@ -166,9 +230,35 @@ struct Toolchain {
     let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     var info = stat()
     guard stat(path, &info) == 0 else { throw Failure("Swift toolchain not found.") }
-    let id =
-      "\(path):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(ProcessInfo.processInfo.operatingSystemVersionString)"
-    let version = String(digest(Data(id.utf8)).prefix(20))
+    var id = [
+      path, String(describing: FileStamp(info)),
+      ProcessInfo.processInfo.operatingSystemVersionString,
+    ]
+    let bin = URL(fileURLWithPath: path).deletingLastPathComponent()
+    for tool in ["swift-frontend", "swift-package", "swift-build", "clang", "ld"] {
+      if stat(bin.item(tool).path, &info) == 0 {
+        id.append(tool + String(describing: FileStamp(info)))
+      }
+    }
+    let sdk = try command("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"], at: root)
+    let sdkPath = String(decoding: sdk, as: UTF8.self).trimmingCharacters(in: .newlines)
+    id.append(sdkPath)
+    for file in [sdkPath, sdkPath + "/SDKSettings.json"] {
+      if stat(file, &info) == 0 { id.append(String(describing: FileStamp(info))) }
+    }
+    let env = ProcessInfo.processInfo.environment
+    for name in [
+      "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "SWIFT_EXEC",
+      "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC",
+    ] {
+      id.append(name + "=" + (env[name] ?? ""))
+    }
+    let version = String(digest(try json(id)).prefix(32))
+    if request.action == "codevisor" || request.action == "plan" {
+      key = version
+      caching = []
+      return
+    }
     let flagfile = root.item("swift-\(version)-\(request.subcommand).capability")
     let supported: Bool
     if let flags = try? String(contentsOf: flagfile, encoding: .utf8) {
@@ -197,7 +287,7 @@ struct Toolchain {
 // the build system validate its incremental state, even on exact snapshot hits.
 func runBuild(
   _ args: [String], in project: URL, via program: String = "/usr/bin/xcrun",
-  requireTestRun: Bool = false
+  requireTestRun: Bool = false, style: Bool = false
 ) throws -> Int32 {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: program)
@@ -215,9 +305,10 @@ func runBuild(
   process.terminationHandler = { _ in done.signal() }
   try process.run()
   let child = process.processIdentifier
-  activeBuildPID = getpgid(child) == child ? -child : child
-  defer { activeBuildPID = 0 }
-  if askedToStop != 0 { _ = Darwin.kill(activeBuildPID, askedToStop) }
+  let pid = getpgid(child) == child ? -child : child
+  if style { activeStylePID = pid } else { activeBuildPID = pid }
+  defer { if style { activeStylePID = 0 } else { activeBuildPID = 0 } }
+  if askedToStop != 0 { _ = Darwin.kill(pid, askedToStop) }
   // SwiftPM can report success on an empty filter. Forward output as it arrives
   // and make its explicit warning actionable for agents, even across pipe chunks.
   let empty = Data("warning: No matching test cases were run".utf8)
@@ -259,6 +350,7 @@ func runBuild(
 }
 
 nonisolated(unsafe) private var activeBuildPID: sig_atomic_t = 0
+nonisolated(unsafe) private var activeStylePID: sig_atomic_t = 0
 nonisolated(unsafe) private var askedToStop: sig_atomic_t = 0
 
 func forwardBuildSignals() {
@@ -267,6 +359,8 @@ func forwardBuildSignals() {
       askedToStop = sig
       let pid = activeBuildPID
       if pid != 0 && pid != -1 { _ = Darwin.kill(pid, sig) }
+      let style = activeStylePID
+      if style != 0 && style != -1 { _ = Darwin.kill(style, sig) }
     }
   }
 }

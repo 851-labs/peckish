@@ -12,7 +12,9 @@ struct SourceDelta: Equatable {
       throw Failure("Specify a Git revision after --base.")
     }
     head = try repo.head()
-    base = try repo.git(["merge-base", ref, "HEAD"]).trimmingCharacters(in: .newlines)
+    base =
+      try ref == "HEAD"
+      ? head : repo.git(["merge-base", ref, head]).trimmingCharacters(in: .newlines)
     let changed = try repo.git([
       "diff", "--relative", "--name-only", "--no-renames", "-z", base, "--", ".",
     ])
@@ -72,26 +74,29 @@ struct TestPlan: Codable {
         of: #"\b(?:let|var)\s+package(?:\s*:\s*Package)?\s*=\s*Package\s*\("#,
         options: .regularExpression) != nil
     else { throw Failure("Cannot project this manifest. Use the complete test suite.") }
-    let names = String(decoding: try json(buildTargets), as: UTF8.self)
-    let products = String(decoding: try json(removedProducts), as: UTF8.self)
-    return original
-      + Data(
-        ("""
-
-        // Peckish private test selection.
-        do {
-          let retained: Set<String> = \(names)
-          package.targets.removeAll { !retained.contains($0.name) }
-          let excludedProducts: Set<String> = \(products)
-          package.products.removeAll { excludedProducts.contains($0.name) }
-        }
-
-        """).utf8)
+    return original + (try projectionSuffix())
   }
 
-  func verify(in package: URL) throws {
+  func projectionSuffix() throws -> Data {
+    let names = String(decoding: try json(buildTargets), as: UTF8.self)
+    let products = String(decoding: try json(removedProducts), as: UTF8.self)
+    return Data(
+      ("""
+
+      // Peckish private test selection.
+      do {
+        let retained: Set<String> = \(names)
+        package.targets.removeAll { !retained.contains($0.name) }
+        let excludedProducts: Set<String> = \(products)
+        package.products.removeAll { excludedProducts.contains($0.name) }
+      }
+
+      """).utf8)
+  }
+
+  func verify(in package: URL, cache: GraphCache? = nil) throws {
     guard partial else { return }
-    let dump = try DependencyGraph.read(at: package).targets
+    let dump = try DependencyGraph.read(at: package, cache: cache, projection: self).targets
     guard Set(dump.map(\.name)) == Set(buildTargets),
       Set(dump.filter { $0.type == "test" }.map(\.name)) == Set(tests)
     else { throw Failure("SwiftPM did not load the planned test selection.") }
@@ -108,15 +113,21 @@ struct DependencyGraph {
     let supported: Bool
   }
 
-  static func read(at package: URL) throws -> (targets: [Target], products: [String: [String]]) {
-    // Avoid holding the caller's SwiftPM lock or creating a local .build
-    // while reading a graph for a worker in another directory.
-    let scratch = FileManager.default.temporaryDirectory.item("peckish-graph-" + UUID().uuidString)
-    try directory(scratch)
-    defer { try? FileManager.default.removeItem(at: scratch) }
-    let bytes = try command(
-      "/usr/bin/xcrun",
-      ["swift", "package", "--scratch-path", scratch.path, "dump-package"], at: package)
+  static func read(at package: URL, cache: GraphCache? = nil, projection: TestPlan? = nil) throws
+    -> (targets: [Target], products: [String: [String]])
+  {
+    func evaluate() throws -> Data {
+      // Avoid holding the caller's SwiftPM lock or creating a local .build
+      // while reading a graph for a worker in another directory.
+      let scratch = FileManager.default.temporaryDirectory.item(
+        "peckish-graph-" + UUID().uuidString)
+      try directory(scratch)
+      defer { try? FileManager.default.removeItem(at: scratch) }
+      return try command(
+        "/usr/bin/xcrun",
+        ["swift", "package", "--scratch-path", scratch.path, "dump-package"], at: package)
+    }
+    let bytes = try cache?.dump(at: package, projection: projection, load: evaluate) ?? evaluate()
     guard let data = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
       let raw = data["targets"] as? [[String: Any]]
     else { throw Failure("SwiftPM returned no package graph.") }
@@ -159,11 +170,13 @@ struct DependencyGraph {
     return (nodes, products)
   }
 
-  static func plan(repo: Repo, prefix: String, delta: SourceDelta, full: Bool = false) throws
+  static func plan(
+    repo: Repo, prefix: String, delta: SourceDelta, full: Bool = false, cache: GraphCache? = nil
+  ) throws
     -> TestPlan
   {
     let package = prefix.isEmpty ? repo.root : repo.root.item(prefix)
-    let (targets, products) = try read(at: package)
+    let (targets, products) = try read(at: package, cache: cache)
     let tests = targets.filter { $0.type == "test" }.map(\.name).sorted()
     let deps = Dictionary(uniqueKeysWithValues: targets.map { ($0.name, $0.deps) })
     var owners = Set<String>()

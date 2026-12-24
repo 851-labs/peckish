@@ -7,15 +7,19 @@ import Foundation
 struct CodevisorBuild {
   let repo: Repo
   let request: BuildRequest
-  let lane: URL
+  let pool: URL
   let current: SourceDelta
   let agent: String
   private let prefix = "packages/swift"
 
-  private func inputs() throws -> BuildInputs {
-    try BuildInputs(
-      repo: repo, configuration: "debug", manifest: prefix + "/Package.swift",
-      codevisor: true)
+  struct Prepared {
+    let flags: [String]
+    let graph: GraphCache
+    let plan: TestPlan
+    let source: BuildInputs?
+    let context: String
+    let key: String
+    var local: Bool { source == nil }
   }
 
   private func nativeArguments() throws -> [String]? {
@@ -36,10 +40,15 @@ struct CodevisorBuild {
       }
       throw Failure("Unrecognized Codevisor Swift options. Use the native check command.")
     }
-    guard lines.contains(where: { $0.hasPrefix("skip swift:test ") }) else {
+    guard
+      lines.contains(where: {
+        $0.hasPrefix("skip swift:test ")
+          && ($0.hasSuffix("(unchanged)") || $0.hasSuffix("(passed on these inputs before)"))
+      })
+    else {
       throw Failure("Unrecognized Codevisor plan. Use the native check command.")
     }
-    if request.full { return [] }
+    if request.force { return [] }
     return nil
   }
 
@@ -71,98 +80,146 @@ struct CodevisorBuild {
     }
   }
 
-  func run() throws -> Int32 {
+  private var weight: Int {
+    max(request.jobs, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+  }
+
+  // Honor the caller's planner before asking for a worker. A native success
+  // can only come from Codevisor itself. Never write a narrowed run to it.
+  func prepare() throws -> Prepared? {
     guard present(repo.root.item("scripts/test-swift.mjs")),
       present(repo.root.item("scripts/check.mjs")),
       present(repo.root.item("packages/swift/main-serial-executor-suites.json"))
-    else {
-      throw Failure("Run peckish codevisor at the Codevisor repository root.")
-    }
+    else { throw Failure("Run peckish codevisor at the Codevisor repository root.") }
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]
     where ProcessInfo.processInfo.environment[name] != nil {
       throw Failure("Use a normal checkout without overriding Git's repository paths.")
     }
     let scheduler = try MachineScheduler()
-    // The runner starts half a machine of parallel test bundles. Charge at
-    // least this much for the native style lane too. Its own tools control
-    // parallelism, so this admits at most two of these jobs at the default
-    // budget without an exclusivity barrier behind a long-running test.
-    let bundleJobs = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)
-    let weight = max(request.jobs, bundleJobs)
-    let started = timeMS()
-    try validateSubmission()
-    let flags = try nativeArguments()
-    if !request.testOnly {
-      let style = try scheduler.withBudget(weight, label: "Codevisor formatting and lint") {
-        try runBuild(
-          ["node", "scripts/check.mjs", "--base=" + request.base, "--lanes=swift-style"],
-          in: repo.root, via: "/usr/bin/env")
-      }
-      guard style == 0 else { return style }
-    }
-    try validateSubmission()
-    guard let flags else {
-      note("[peckish] Codevisor's planner skipped swift:test.")
-      return 0
-    }
-    return try scheduler.withBudget(weight, label: "Codevisor Swift") {
-      let start = timeMS()
-      let source = try inputs()
+    return try scheduler.withBudget(max(1, scheduler.capacity / 4), label: "Codevisor plan") {
+      let started = timeMS()
       try validateSubmission()
-      // Keep hardware coverage whenever the native planner opts into it,
-      // including edits to supporting tools outside the package graph.
+      guard let flags = try nativeArguments() else { return nil }
+      let compiler = try Toolchain(request, at: pool)
+      let graph = GraphCache(root: pool, compiler: compiler.key)
       if flags.isEmpty && !request.full {
-        note("[peckish] Codevisor requested hardware checks. Keeping the full package.")
+        note("[peckish] Hardware checks enabled. Keeping the full package.")
       }
       let plan = try DependencyGraph.plan(
-        repo: repo, prefix: prefix, delta: current, full: request.full || flags.isEmpty)
+        repo: repo, prefix: prefix, delta: current, full: request.full || flags.isEmpty,
+        cache: graph)
       guard !plan.tests.isEmpty else { throw Failure("No Codevisor test targets found.") }
-      let compiler = try Toolchain(request, at: lane.deletingLastPathComponent())
-      let identity = source.context + "-" + compiler.key
-      let dir = lane.item("codevisor")
-      let root = dir.item("workspace")
-      let receipt = dir.item("context")
-      let busy = dir.item("busy")
-      let fm = FileManager.default
-      try directory(lane)
-      try directory(dir)
-      guard !present(busy) else {
-        throw Failure(
-          "This Codevisor worker was interrupted. Check that its tools have exited before removing \(busy.path)."
-        )
-      }
-      let reuse = (try? String(contentsOf: receipt, encoding: .utf8)) == identity && present(root)
-      if !reuse && present(root) {
-        // A failed or interrupted attempt is never a source of shared state.
-        try fm.removeItem(at: root)
-      }
-      if present(receipt) { try fm.removeItem(at: receipt) }
-      let changed = try source.installChecked(in: root, selection: plan, package: prefix)
-      try prepareTools(root)
-      try requireActiveBuild()
-      let ready = timeMS()
-      let mode = reuse ? "incremental" : "cold"
+      let local = try request.useLocal(in: repo.root.item(prefix), partial: plan.partial)
+      let source =
+        try local
+        ? nil
+        : BuildInputs(
+          repo: repo, configuration: "debug", manifest: prefix + "/Package.swift", codevisor: true,
+          indexFile: pool.item("inputs").item(agent + ".index"))
+      let context = digest(
+        try json(["cv3-digest", source?.context ?? "", compiler.key, String(request.jobs)]))
+      let key = digest(
+        try json([
+          context, source?.revision ?? "", digest(try json(plan.buildTargets)),
+          digest(try json(flags)),
+        ]))
       note(
-        "[peckish] \(lane.lastPathComponent) · \(mode) · \(changed) files updated · setup \(ready-start) ms · queue and style \(start) ms"
+        "[peckish] Plan · \(timeMS()-started) ms · \(source?.count ?? 0) entries · \(source?.readCount ?? 0) content reads · \(key.prefix(12))"
       )
-      var args = ["node", "scripts/test-swift.mjs"] + flags + ["-j", String(request.jobs)]
-      if request.verbose { args.append("-v") }
-      try Data(String(getpid()).utf8).write(to: busy, options: .atomic)
-      let code = try runBuild(args, in: root, via: "/usr/bin/env", requireTestRun: true)
-      if code < 128 { try fm.removeItem(at: busy) }
-      guard code == 0 else { return code }
-      guard let final = try? inputs(), final.revision == source.revision else {
-        throw ChangedDuringBuild()
+      return Prepared(
+        flags: flags, graph: graph, plan: plan, source: source, context: context, key: key)
+    }
+  }
+
+  private func style() throws -> Int32 {
+    try runBuild(
+      ["node", "scripts/check.mjs", "--base=" + request.base, "--lanes=swift-style"],
+      in: repo.root, via: "/usr/bin/env", style: true)
+  }
+
+  func skipped() throws -> Int32 {
+    try validateSubmission()
+    note("[peckish] Codevisor's planner skipped swift:test. No build worker requested.")
+    if !request.testOnly {
+      let result = try MachineScheduler().withBudget(weight, label: "Codevisor style") {
+        try style()
       }
-      try validateSubmission()
-      // A routing hint only. Reuse still requires a matching compiler and
-      // input context, and the complete file inventory is always reconciled.
-      try Data(agent.utf8).write(to: dir.item("last-worktree"), options: .atomic)
-      try Data(identity.utf8).write(to: receipt, options: .atomic)
+      if result != 0 { return result }
+    }
+    try validateSubmission()
+    return 0
+  }
+
+  func run(_ job: Prepared, lane: URL? = nil) throws -> Int32 {
+    let scheduler = try MachineScheduler()
+    let cpus = ProcessInfo.processInfo.activeProcessorCount
+    let automatic = job.local && getenv("PECKISH_JOBS") == nil
+    let upTo = automatic ? min(scheduler.capacity, cpus) : weight
+    return try scheduler.withBudget(weight, idle: upTo, label: "Codevisor Swift") { granted in
+      let started = timeMS()
+      let store = lane.map {
+        CodevisorStore(
+          lane: $0, context: job.context, key: job.key, agent: agent, keep: request.keep)
+      }
+      let root = store?.root ?? repo.root
+      let graph = TaskGraph()
+      var end = ["swift"]
+      if !request.testOnly {
+        try graph.add("style") { try self.style() }
+        end.append("style")
+      }
+      try graph.add("prepare") {
+        try self.validateSubmission()
+        if let source = job.source, let store {
+          let (mode, reason) = try store.begin()
+          let changed = try source.installChecked(
+            in: root, selection: job.plan, package: self.prefix, cache: job.graph)
+          try self.prepareTools(root)
+          note("[peckish] Location · shared · \(reason) · \(job.key.prefix(12))")
+          note(
+            "[peckish] \(store.lane.lastPathComponent) · \(mode) · \(changed) files updated · setup \(timeMS()-started) ms · admitted \(started) ms"
+          )
+        } else if job.local && store == nil {
+          note(
+            "[peckish] Location · local · \(self.request.location == .local ? "requested" : "existing Swift products")"
+          )
+          note("[peckish] \(job.plan.summary)")
+        } else {
+          throw Failure("Invalid build location.")
+        }
+        return 0
+      }
+      try graph.add("swift", after: ["prepare"]) {
+        var args = ["node", "scripts/test-swift.mjs"] + job.flags
+        if automatic && granted >= cpus {
+          note("[peckish] Compiler · native local parallelism · machine idle at admission")
+        } else {
+          let jobs = automatic && granted > self.weight ? granted : self.request.jobs
+          args += ["-j", String(jobs)]
+          note("[peckish] Compiler · \(jobs) jobs")
+        }
+        if self.request.verbose { args.append("-v") }
+        if let store { try Data(String(getpid()).utf8).write(to: store.busy, options: .atomic) }
+        let code = try runBuild(args, in: root, via: "/usr/bin/env", requireTestRun: true)
+        if code < 128, let store { try FileManager.default.removeItem(at: store.busy) }
+        return code
+      }
+      try graph.add("verify", after: end) {
+        try self.validateSubmission()
+        try job.source?.verifyCurrent()
+        return 0
+      }
+      if let store {
+        try graph.add("publish", after: ["verify"]) {
+          try store.finish()
+          return 0
+        }
+      }
+      let code = try graph.run(parallelism: min(2, scheduler.capacity))
       note(
-        "[peckish] Codevisor done · runner and validation \(timeMS()-ready) ms · worker \(timeMS()-started) ms · total \(timeMS()) ms"
+        "[peckish] Codevisor done · worker \(timeMS()-started) ms · total \(timeMS()) ms · exit \(code)"
       )
-      return 0
+      return code
     }
   }
 }

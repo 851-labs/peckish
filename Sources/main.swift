@@ -7,6 +7,7 @@ private let usage = """
     peckish test --affected [--base REF]            Test targets affected by a Git diff
     peckish plan [--base REF] [--json]              Show the SwiftPM test and build scope
     peckish codevisor [--base REF] [--full]         Run Codevisor's Swift checks
+                    [--force]                       Run tests even on a native skip
                     [--tests-only]                  Omit formatting and lint
     peckish build [--product NAME | --target NAME]   Build and export products
     peckish build --build-tests                      Build the test bundles
@@ -15,8 +16,9 @@ private let usage = """
     peckish pool                                    Show cache and workers
     peckish machine                                 Show machine reservations
 
-  SwiftPM runs at the package root. Each worker starts from a saved build when
-  available. SwiftPM checks what needs rebuilding. Tests run on every request.
+  Use --location auto|local|shared with build, test or codevisor. Auto keeps
+  warm local builds and uses shared workers for fresh or projected packages.
+  Peckish never caches a test result. Codevisor's native planner can skip a lane.
 
   Native macOS Xcode examples
     peckish test --project App.xcodeproj --scheme App [--only-testing AppTests]
@@ -27,7 +29,8 @@ private let usage = """
   jobs. Codevisor divides the budget across workers. The base defaults to HEAD.
   Use --full for all Codevisor test bundles, including unaffected targets.
   Configure PECKISH_BUDGET, PECKISH_WORKERS, PECKISH_JOBS, PECKISH_KEEP and PECKISH_HOME.
-  PECKISH_COMPILER_CACHE=off disables compiler cache flags.
+  PECKISH_COMPILER_CACHE=off disables compiler cache flags. PECKISH_ARTIFACTS=off
+  disables exact product restores. PECKISH_REHASH=1 rereads all file contents.
 
   Optional diagnostics only
     peckish serve --target NAME [--jobs 4]

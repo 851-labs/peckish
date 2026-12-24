@@ -31,10 +31,9 @@ private struct SourceEntry: Codable, Equatable {
     link = nil
   }
 
-  init(_ url: URL, allowLinksInside root: URL? = nil) throws {
-    var st = stat()
-    guard lstat(url.path, &st) == 0 else { throw ChangedDuringBuild() }
+  init(_ path: String, _ st: stat, index: FileIndex, allowLinksInside root: URL? = nil) throws {
     if let root, st.st_mode & S_IFMT == S_IFLNK {
+      let url = URL(fileURLWithPath: path, isDirectory: false)
       let target = try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
       let dest = url.deletingLastPathComponent().item(target).standardizedFileURL
       let parent = root.path + "/"
@@ -49,14 +48,14 @@ private struct SourceEntry: Codable, Equatable {
       return
     }
     if st.st_mode & S_IFMT == S_IFLNK {
-      throw Failure("Unsupported symbolic input at \(url.path).")
+      throw Failure("Unsupported symbolic input at \(path).")
     }
     guard st.st_mode & S_IFMT == S_IFREG else {
-      throw Failure("Unsupported submodule or special file at \(url.path).")
+      throw Failure("Unsupported submodule or special file at \(path).")
     }
     link = nil
     executable = st.st_mode & 0o111 != 0
-    hash = digest(try Data(contentsOf: url, options: .mappedIfSafe))
+    hash = try index.hash(path, st)
   }
 }
 
@@ -67,16 +66,46 @@ struct BuildInputs {
   private let files: [String: SourceEntry]
   private let manifest: String
   private let codevisor: Bool
+  private let index: FileIndex
+  let configuration: String
+  let indexFile: URL?
+  var readCount: Int { index.reads }
+  var closedPackage: Bool {
+    guard !codevisor, manifest == "Package.swift",
+      !files.keys.contains(where: {
+        $0.hasPrefix("Package@") || $0.hasPrefix(".swiftpm/") || $0.hasSuffix("/Package.swift")
+          || $0.hasPrefix("Plugins/")
+          || (($0.hasPrefix("Sources/") || $0.hasPrefix("Tests/")) && !$0.hasSuffix(".swift"))
+      }),
+      let bytes = try? Data(contentsOf: repo.root.item(manifest)),
+      digest(bytes) == files[manifest]?.hash,
+      let shape = ManifestShape(bytes), !shape.hasExternalInputs,
+      shape.text.range(of: #"\b(?:path|resources|plugins)\s*:"#, options: .regularExpression) == nil
+    else { return false }
+    return true
+  }
+
+  func verifyCurrent() throws {
+    guard
+      let now = try? BuildInputs(
+        repo: repo, configuration: configuration, manifest: manifest, codevisor: codevisor,
+        indexFile: indexFile, previous: index), now.revision == revision
+    else { throw ChangedDuringBuild() }
+  }
   var count: Int { files.count }
   var hashes: [String: String] { files.mapValues { $0.hash + ($0.executable ? "+" : "") } }
 
   init(
     repo: Repo, configuration: String, manifest: String = "Package.swift",
-    codevisor: Bool = false
+    codevisor: Bool = false, indexFile: URL? = nil, previous: FileIndex? = nil
   ) throws {
     self.repo = repo
     self.manifest = manifest
     self.codevisor = codevisor
+    self.configuration = configuration
+    self.indexFile = indexFile
+    let index = FileIndex(at: indexFile, previous: previous)
+    self.index = index
     let list = try repo.git([
       "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".",
       ":(exclude).build/",
@@ -85,34 +114,70 @@ struct BuildInputs {
     let viewer = "packages/swift/CodevisorUI/Sources/CodevisorUI/Resources/ModelViewer/viewer.js"
     if codevisor, present(repo.root.item(viewer)), !names.contains(viewer) { names.append(viewer) }
     var files = [String: SourceEntry]()
+    let root = repo.root.path + "/"
     var parents = Set<String>()
+    files.reserveCapacity(names.count)
     for name in names {
-      // The reference-library submodules are not Codevisor build targets.
       if codevisor && name.hasPrefix(".repos/") { continue }
-      let components = name.split(separator: "/")
-      guard !components.isEmpty, !name.hasPrefix("/"), !components.contains(".."),
-        !components.contains("."), !components.contains(where: { $0.lowercased() == ".git" }),
-        components.first != ".build", files[name] == nil
+      guard !name.isEmpty, !name.hasPrefix("/"), files[name] == nil, !name.hasPrefix(".build/")
       else {
         throw Failure("Ambiguous, conflicted or unsupported path in Git inventory.")
       }
-      let url = repo.root.item(name)
-      if !present(url) {
+      // All inventory names originate from Git. Check physical parents once
+      // per directory, before reading any file beneath them.
+      let path = root + name
+      if let slash = name.lastIndex(of: "/") {
+        let parent = String(name[..<slash])
+        if parents.insert(parent).inserted {
+          var sub = root
+          var missing = false
+          for component in parent.split(separator: "/") {
+            guard component != "..", component != ".", component.lowercased() != ".git" else {
+              throw Failure("Unexpected source path.")
+            }
+            sub += component
+            var info = stat()
+            if lstat(sub, &info) != 0 {
+              guard errno == ENOENT || errno == ENOTDIR else {
+                throw Failure("Cannot inspect input parent.")
+              }
+              missing = true
+              break
+            }
+            guard info.st_mode & S_IFMT != S_IFLNK else {
+              throw Failure("Unexpected symbolic parent for \(name).")
+            }
+            sub += "/"
+          }
+          if missing {
+            parents.remove(parent)
+            continue
+          }
+        }
+      }
+      var st = stat()
+      if lstat(path, &st) != 0 {
         if errno == ENOENT || errno == ENOTDIR { continue }
         throw Failure("Cannot read \(name).")
       }
-      let parent = url.deletingLastPathComponent()
-      if parents.insert(parent.path).inserted, parent.resolvingSymlinksInPath().path != parent.path
-      {
-        throw Failure("Unexpected symbolic parent for \(name).")
-      }
-      files[name] = try SourceEntry(url, allowLinksInside: codevisor ? repo.root : nil)
+      files[name] = try SourceEntry(
+        path, st, index: index, allowLinksInside: codevisor ? repo.root : nil)
     }
     guard let source = files[manifest], source.link == nil else {
       throw Failure("\(manifest) must be visible to Git.")
     }
     self.files = files
-    revision = digest(try json(files))
+    var bytes = Data()
+    bytes.reserveCapacity(files.count * 140)
+    for path in files.keys.sorted() {
+      guard let entry = files[path] else { continue }
+      bytes.append(contentsOf: path.utf8)
+      bytes.append(0)
+      bytes.append(entry.link == nil ? (entry.executable ? 1 : 0) : 2)
+      bytes.append(contentsOf: entry.hash.utf8)
+    }
+    revision = digest(bytes)
+    index.save()
     var inputs = [String: String]()
     let env = ProcessInfo.processInfo.environment
     for name in [
@@ -132,11 +197,14 @@ struct BuildInputs {
     context = digest(try json(inputs))
   }
 
-  func installChecked(in directory: URL, selection: TestPlan?, package: String = "") throws -> Int {
+  func installChecked(
+    in directory: URL, selection: TestPlan?, package: String = "", cache: GraphCache? = nil
+  ) throws -> Int {
     let changed = try install(in: directory, selection: selection)
     if let selection {
       do {
-        try selection.verify(in: package.isEmpty ? directory : directory.item(package))
+        try selection.verify(
+          in: package.isEmpty ? directory : directory.item(package), cache: cache)
         note("[peckish] \(selection.summary)")
       } catch {
         try requireActiveBuild()
@@ -155,6 +223,8 @@ struct BuildInputs {
   func install(in destination: URL, selection: TestPlan? = nil) throws -> Int {
     let manager = FileManager.default
     try directory(destination)
+    let outputIndex = FileIndex(
+      at: destination.deletingLastPathComponent().item("managed-files.index"))
     var desired = files
     var override: Data?
     if let selection, selection.partial, let original = files[manifest] {
@@ -179,39 +249,41 @@ struct BuildInputs {
     }
     var kept = Set<String>()
     var changed = 0
-    func walk(_ dir: URL, _ prefix: String) throws {
-      for name in try manager.contentsOfDirectory(atPath: dir.path) {
+    func walk(_ dir: String, _ prefix: String) throws -> Bool {
+      var populated = false
+      for name in try manager.contentsOfDirectory(atPath: dir) {
         let path = prefix + name
-        let url = dir.item(name)
+        let url = dir + "/" + name
         var st = stat()
-        guard lstat(url.path, &st) == 0 else {
-          throw Failure("Cannot inspect managed path \(path).")
-        }
+        guard lstat(url, &st) == 0 else { throw Failure("Cannot inspect managed path \(path).") }
+        let kind = st.st_mode & S_IFMT
         if preserved.contains(path) {
-          guard st.st_mode & S_IFMT == S_IFDIR else {
+          guard kind == S_IFDIR else {
             throw Failure("Invalid managed build directory at \(path).")
           }
-          continue
-        }
-        let kind = st.st_mode & S_IFMT
-        if kind == S_IFDIR && desired[path] == nil {
-          try walk(url, path + "/")
-          if try manager.contentsOfDirectory(atPath: url.path).isEmpty {
-            try manager.removeItem(at: url)
+          populated = true
+        } else if kind == S_IFDIR && desired[path] == nil {
+          if try walk(url, path + "/") {
+            populated = true
+          } else {
+            try manager.removeItem(atPath: url)
           }
         } else if let target = desired[path],
-          (kind == S_IFREG && target.link == nil && (try? SourceEntry(url)) == target)
+          (kind == S_IFREG && target.link == nil
+            && (try? SourceEntry(url, st, index: outputIndex)) == target)
             || (kind == S_IFLNK && target.link != nil
-              && (try? manager.destinationOfSymbolicLink(atPath: url.path)) == target.link)
+              && (try? manager.destinationOfSymbolicLink(atPath: url)) == target.link)
         {
           kept.insert(path)
+          populated = true
         } else {
-          try manager.removeItem(at: url)
+          try manager.removeItem(atPath: url)
           if desired[path] == nil { changed += 1 }
         }
       }
+      return populated
     }
-    try walk(destination, "")
+    _ = try walk(destination.path, "")
     for (name, info) in desired where !kept.contains(name) {
       let source = repo.root.item(name)
       let target = destination.item(name)
@@ -229,9 +301,14 @@ struct BuildInputs {
         try bytes.write(to: target, options: .atomic)
         try manager.setAttributes(
           [.posixPermissions: info.executable ? 0o755 : 0o644], ofItemAtPath: target.path)
+        try outputIndex.record(target.path, hash: info.hash)
       }
       changed += 1
     }
+    outputIndex.save()
+    note(
+      "[peckish] Inputs · \(count) entries · \(readCount) source reads · \(outputIndex.reads) worker reads · \(changed) updates"
+    )
     return changed
   }
 }

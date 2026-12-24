@@ -4,7 +4,7 @@ import Foundation
 // A recursive clonefile of thousands of freshly written files can stall for
 // seconds. copyfile walks the tree and clones each eligible file separately.
 // It preserves timestamps and symlinks and falls back to physical copies.
-private func copyBuildTree(_ src: URL, _ dst: URL) -> Bool {
+func copyBuildTree(_ src: URL, _ dst: URL) -> Bool {
   let flags = copyfile_flags_t(
     COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_ALL | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
   return copyfile(src.path, dst.path, nil, flags) == 0
@@ -153,6 +153,7 @@ struct BuildPool {
   private var published: URL {
     root.item("products").item(agent).item(request.configuration)
   }
+  private var inputIndex: URL { root.item("inputs").item(agent + ".index") }
 
   init(_ request: BuildRequest) throws {
     self.request = request
@@ -252,9 +253,62 @@ struct BuildPool {
     return try body(lane)
   }
 
+  private func codevisor(_ task: CodevisorBuild, job: CodevisorBuild.Prepared) throws -> Int32 {
+    if job.local { return try task.run(job) }
+    return try singleProducer(root, job.key) {
+      let routes = root.item("codevisor-routes")
+      try directory(routes)
+      let exact = routes.item(String(job.key.prefix(5)))
+      let preferred = routes.item(agent)
+      func perform(_ lane: Lane) throws -> Int32 {
+        let claim = routes.item(lane.name + ".pid")
+        try Data(String(getpid()).utf8).write(to: claim, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: claim) }
+        let status = try task.run(job, lane: lane.dir)
+        if status == 0 {
+          try? Data((job.key + ":" + lane.name).utf8).write(to: exact, options: .atomic)
+          try? Data(lane.name.utf8).write(to: preferred, options: .atomic)
+        }
+        return status
+      }
+      let match = try? String(contentsOf: exact, encoding: .utf8)
+      let prior = try? String(contentsOf: preferred, encoding: .utf8)
+      if let lane = lanes.first(where: { match == job.key + ":" + $0.name })
+        ?? lanes.first(where: { prior == $0.name })
+      {
+        // A stable path is worth waiting for. A foreign lock without a
+        // running Codevisor client can still spill to an available worker.
+        let claim = routes.item(lane.name + ".pid")
+        let fd = open(lane.lock.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        if fd >= 0 {
+          defer { close(fd) }
+          let start = timeMS()
+          while true {
+            try requireActiveBuild()
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+              note(
+                "[peckish] Worker acquired · \(lane.name) · affinity · \(timeMS()) ms since launch")
+              return try perform(lane)
+            }
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+              throw Failure("Cannot lock selected worker.")
+            }
+            if timeMS() - start > 350 {
+              guard let pid = try? String(contentsOf: claim, encoding: .utf8),
+                let owner = Int32(pid), owner > 0, kill(owner, 0) == 0
+              else { break }
+            }
+            usleep(50_000)
+          }
+        }
+      }
+      return try withCodevisorWorker(perform)
+    }
+  }
+
   // Export the complete product directory to preserve relative resources
   // for runnable SwiftPM executables. A later job cannot mutate this copy.
-  private func publish(_ project: URL) throws {
+  private func publish(_ project: URL, inputs: BuildInputs, products: ProductsCache? = nil) throws {
     // Git can spell a temp root as /private/var while Foundation returns /var
     // after resolving .build/debug. Canonicalize both sides of the containment
     // check, but keep .build itself inside this worker's project.
@@ -271,10 +325,10 @@ struct BuildPool {
     guard bin.path.hasPrefix(scratch.path + "/"), present(bin) else {
       throw Failure("Expected SwiftPM build products under \(scratch.path), got \(bin.path).")
     }
-    try export(bin)
+    try export(bin, inputs: inputs, products: products)
   }
 
-  private func export(_ bin: URL) throws {
+  private func export(_ bin: URL, inputs: BuildInputs, products: ProductsCache? = nil) throws {
     let fm = FileManager.default
     try directory(published.deletingLastPathComponent())
     let incoming = published.deletingLastPathComponent().item("tmp-" + UUID().uuidString)
@@ -283,6 +337,12 @@ struct BuildPool {
       if present(incoming) { try fm.removeItem(at: incoming) }
       try fm.copyItem(at: bin, to: incoming)
     }
+    // Validate the private copy before exposing it. An agent can freely
+    // rewrite its export without ever becoming the source of a shared blob.
+    try inputs.verifyCurrent()
+    products?.save(incoming)
+    try requireActiveBuild()
+    if products != nil { try inputs.verifyCurrent() }
     if present(published) {
       guard
         renameatx_np(AT_FDCWD, incoming.path, AT_FDCWD, published.path, UInt32(RENAME_SWAP)) == 0
@@ -295,29 +355,24 @@ struct BuildPool {
     note("[peckish] Products \(published.path)")
   }
 
-  private func perform(_ lane: Lane, id: String, inputs: BuildInputs, compiler: Toolchain) throws
+  private func perform(
+    _ lane: Lane, id: String, inputs: BuildInputs, compiler: Toolchain, plan: TestPlan? = nil,
+    products: ProductsCache? = nil
+  ) throws
     -> Int32
   {
     try locked(lane.lock) {
       try MachineScheduler().withBudget(request.jobs, label: "SwiftPM " + request.action) {
         let start = timeMS()
         let generation = inputs.context + "-" + compiler.key
-        if start > 500 {
-          guard let current = try? BuildInputs(repo: repo, configuration: request.configuration),
-            current.revision == inputs.revision
-          else { throw ChangedDuringBuild() }
-        }
+        if start > 500 { try inputs.verifyCurrent() }
         let strategy = try lane.restore(id, context: generation, inputs: inputs)
         var committed = false
         defer {
           if !committed && present(lane.live) { try? FileManager.default.removeItem(at: lane.live) }
         }
-        let plan =
-          try request.affected
-          ? DependencyGraph.plan(
-            repo: repo, prefix: "", delta: SourceDelta(repo: repo, ref: request.base))
-          : nil
-        let changed = try inputs.installChecked(in: lane.project, selection: plan)
+        let changed = try inputs.installChecked(
+          in: lane.project, selection: plan, cache: GraphCache(root: root, compiler: compiler.key))
         let ready = timeMS()
         try requireActiveBuild()
         let origin: String
@@ -346,10 +401,10 @@ struct BuildPool {
           }
           return code
         }
-        guard let now = try? BuildInputs(repo: repo, configuration: request.configuration),
-          now.revision == inputs.revision
-        else { throw ChangedDuringBuild() }
-        if request.action == "build" { try publish(lane.project) }
+        try inputs.verifyCurrent()
+        if request.action == "build" {
+          try publish(lane.project, inputs: inputs, products: products)
+        }
         try lane.save(id, context: generation, inputs: inputs, request: request, success: true)
         committed = true
         note(
@@ -360,17 +415,62 @@ struct BuildPool {
     }
   }
 
+  private func swiftPM(_ inputs: BuildInputs, _ compiler: Toolchain) throws -> Int32 {
+    let plan =
+      try request.affected
+      ? DependencyGraph.plan(
+        repo: repo, prefix: "", delta: SourceDelta(repo: repo, ref: request.base),
+        cache: GraphCache(root: root, compiler: compiler.key)) : nil
+    let local = try request.useLocal(in: repo.root, partial: plan?.partial == true)
+    // Local SwiftPM can see ignored inputs that are intentionally absent
+    // from a Git worktree snapshot. Never cache or replay that local output.
+    let products =
+      try local
+      ? nil : ProductsCache(at: root, inputs: inputs, request: request, compiler: compiler)
+    let selection = plan?.tests ?? []
+    let key =
+      try products?.key
+      ?? digest(
+        json([
+          inputs.context, inputs.revision, compiler.key,
+          request.subcommand, digest(json(selection)), digest(json(request.swiftArguments)),
+        ]))
+    let route = root.item("flights").item(String(key.prefix(5)) + ".swift")
+    return try singleProducer(root, key) {
+      if let products, try products.restore({ try export($0, inputs: inputs) }) { return 0 }
+      let code: Int32
+      if local {
+        code = try MachineScheduler().withBudget(request.jobs, label: "Local SwiftPM") {
+          try inputs.verifyCurrent()
+          note("[peckish] Location · local · SwiftPM in this checkout")
+          if let plan { note("[peckish] \(plan.summary)") }
+          let result = try runBuild(request.arguments(compiler.caching), in: repo.root)
+          guard result == 0 else { return result }
+          try inputs.verifyCurrent()
+          if request.action == "build" { try publish(repo.root, inputs: inputs) }
+          return 0
+        }
+      } else {
+        var lane = try select()
+        if let hint = try? String(contentsOf: route, encoding: .utf8),
+          let matching = lanes.first(where: { hint == key + ":" + $0.name })
+        {
+          lane = matching
+        }
+        note("[peckish] Location · shared · \(lane.name)")
+        code = try perform(
+          lane, id: agent, inputs: inputs, compiler: compiler, plan: plan, products: products)
+        if code == 0 { try? Data((key + ":" + lane.name).utf8).write(to: route, options: .atomic) }
+      }
+      return code
+    }
+  }
+
   private func native(_ selection: XcodeSelection, inputs: BuildInputs, lane: Lane) throws -> Int32
   {
     try locked(lane.lock) {
       let state = root.item("xcode").item(agent).item(request.configuration)
-      func validate() throws {
-        guard
-          let current = try? BuildInputs(
-            repo: repo, configuration: request.configuration, manifest: selection.manifest),
-          current.revision == inputs.revision
-        else { throw ChangedDuringBuild() }
-      }
+      func validate() throws { try inputs.verifyCurrent() }
       try validate()
       let start = timeMS()
       note("[peckish] \(lane.name) · wait+scan \(start) ms · worktree-specific DerivedData")
@@ -384,7 +484,7 @@ struct BuildPool {
         guard present(bin) else {
           throw Failure("Expected the default macOS Xcode products directory at \(bin.path).")
         }
-        try export(bin)
+        try export(bin, inputs: inputs)
       }
       note(
         "[peckish] \(request.action) finished · \(timeMS() - start) ms including Xcode · total \(timeMS()) ms"
@@ -407,10 +507,15 @@ struct BuildPool {
       for lane in lanes {
         let n = try lane.states().count
         let label = n == 1 ? "build" : "builds"
+        let savedCV =
+          (try? FileManager.default.contentsOfDirectory(
+            atPath: lane.dir.item("codevisor/snapshots").path
+          ).count) ?? 0
         let cv =
           present(lane.dir.item("codevisor/busy"))
           ? " · Codevisor in progress or interrupted"
-          : present(lane.dir.item("codevisor/context")) ? " · Codevisor warm" : ""
+          : present(lane.dir.item("codevisor/context"))
+            ? " · Codevisor warm · \(savedCV) archived" : ""
         print("\(lane.name) · \(lane.status) · \(n) saved SwiftPM \(label)\(cv)")
       }
       return 0
@@ -424,7 +529,8 @@ struct BuildPool {
       let plan = try MachineScheduler().withBudget(1, label: "SwiftPM dependency graph") {
         let delta = try SourceDelta(repo: repo, ref: request.base)
         return try DependencyGraph.plan(
-          repo: repo, prefix: prefix, delta: delta, full: request.full)
+          repo: repo, prefix: prefix, delta: delta, full: request.full,
+          cache: GraphCache(root: root, compiler: try Toolchain(request, at: root).key))
       }
       if request.machineReadable {
         print(String(decoding: try json(plan), as: UTF8.self))
@@ -436,24 +542,26 @@ struct BuildPool {
       return 0
     }
     if request.action == "codevisor" {
-      let submission = try SourceDelta(repo: repo, ref: request.base, watch: true)
-      return try locked(root.item(agent + ".lock")) {
-        try withCodevisorWorker { lane in
-          try CodevisorBuild(
-            repo: repo, request: request, lane: lane.dir, current: submission, agent: agent
-          )
-          .run()
+      return try MachineScheduler().withClient {
+        let submission = try SourceDelta(repo: repo, ref: request.base, watch: true)
+        return try locked(root.item(agent + ".lock")) {
+          let task = CodevisorBuild(
+            repo: repo, request: request, pool: root, current: submission, agent: agent)
+          guard let job = try task.prepare() else { return try task.skipped() }
+          return try codevisor(task, job: job)
         }
       }
     }
     if let xcode = request.xcode {
       let snapshot = try BuildInputs(
-        repo: repo, configuration: request.configuration, manifest: xcode.manifest)
+        repo: repo, configuration: request.configuration, manifest: xcode.manifest,
+        indexFile: inputIndex)
       return try locked(root.item(agent + ".lock")) {
         try native(xcode, inputs: snapshot, lane: select())
       }
     }
-    let snapshot = try BuildInputs(repo: repo, configuration: request.configuration)
+    let snapshot = try BuildInputs(
+      repo: repo, configuration: request.configuration, indexFile: inputIndex)
     let compiler = try Toolchain(request, at: root)
     if request.action == "warm" {
       for worker in lanes {
@@ -463,8 +571,7 @@ struct BuildPool {
       return 0
     }
     return try locked(root.item(agent + ".lock")) {
-      let lane = try select()
-      return try perform(lane, id: agent, inputs: snapshot, compiler: compiler)
+      return try swiftPM(snapshot, compiler)
     }
   }
 }
