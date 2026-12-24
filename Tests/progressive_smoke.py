@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Prove cache invalidation, identical work, actual executions and local placement."""
 
+import fcntl
+import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -308,6 +312,82 @@ def codevisor(work):
         "✓ Test-only failures retried privately. Changed inputs, a damaged database, a different owner and a compile error all missed.",
         flush=True,
     )
+
+    # Real, queued request. Keep two clients, with A parked and B live.
+    # C arrives, A queues behind it, and B is the only idle client.
+    c = work / "third"
+    git(a, "worktree", "add", "-q", "--detach", str(c), "HEAD")
+    cache = work / "pressure"
+
+    def edit(p, identity, keep=2, reserve=0, **extra):
+        (p / package / CLIENT).write_text(FILES[CLIENT].replace("-A", "-" + identity))
+        return run(
+            p,
+            "--full",
+            PK_EXPECTED="red-" + identity,
+            PECKISH_HOME=str(cache),
+            PECKISH_MIN_FREE_GIB=str(reserve),
+            PECKISH_KEEP=str(keep),
+            **single,
+            **extra,
+        )
+
+    assert "RAN-CLIENT red-one" in edit(a, "one")
+    assert "forked build" in edit(b, "two")
+    (pool,) = (cache / "v1").glob("*")
+    # Foundation may spell /private/var as /var. Read the actual owner
+    # identifier from the checkpoint that the worker parked for A.
+    saved = pool / "worker-1/codevisor/snapshots"
+    (first,) = saved.glob("*/ready.json")
+    owner = json.loads(first.read_text())["worktree"]
+    assert len(owner) == 32 and (pool / (owner + ".lock")).is_file()
+    gate = work / "pause"
+    with ThreadPoolExecutor(max_workers=2) as queue:
+        third = queue.submit(edit, c, "three", PK_BARRIER=str(gate))
+        deadline = time.monotonic() + 45
+        while not gate.exists() and time.monotonic() < deadline and not third.done():
+            time.sleep(0.025)
+        assert gate.exists()
+        try:
+            returning = queue.submit(edit, a, "four")
+            with (pool / (owner + ".lock")).open() as marker:
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    try:
+                        fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        break
+                    fcntl.flock(marker, fcntl.LOCK_UN)
+                    time.sleep(0.025)
+                else:
+                    raise AssertionError("The returning checkout never queued.")
+        finally:
+            Path(str(gate) + ".done").touch()
+        completed, restored = third.result(), returning.result()
+    assert "Evicted Swift state" in completed and "retention limit" in completed
+    assert "resumed worktree" in restored and "RAN-CLIENT red-four" in restored
+    assert len(list(saved.glob("*/ready.json"))) == 1
+    assert "RAN-CLIENT red-five" in edit(c, "five", keep=1)
+    assert not list(saved.glob("*/ready.json"))
+    print(
+        "✓ With three clients and two slots, the queued checkout resumed and the idle checkpoint was evicted. A one-slot cap was enforced.",
+        flush=True,
+    )
+
+    # Simulate a small dip below the allocation threshold without writing
+    # dummy data or changing the system. Allow for concurrent disk activity.
+    assert "forked build" in edit(a, "six")
+    gib = 1024**3
+    threshold = int(shutil.disk_usage(work).free / gib) + 2
+    if 12 <= threshold <= 1024:
+        result = edit(c, "seven", reserve=threshold)
+        assert "resumed worktree" in result
+        if "Kept recently used or requested Swift state" in result:
+            assert "resumed worktree" in edit(a, "eight")
+            print(
+                "✓ A small free-space dip preserved the last peer. Its next real build resumed.",
+                flush=True,
+            )
 
 
 def adaptive(work):

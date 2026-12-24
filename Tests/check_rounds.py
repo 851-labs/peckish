@@ -4,6 +4,7 @@
 import argparse
 import csv
 import hashlib
+import itertools
 import json
 import math
 import statistics
@@ -72,6 +73,11 @@ def check(directory):
         key = (mode, phase, i)
         assert mode in meta and phase in meta[mode]["settings"]["rounds"]
         assert r["layout"] == meta[mode]["settings"]["layout"]
+        width = int(meta[mode]["settings"]["wave_width"])
+        assert int(r["window"]) == (i - 1) // width + 1
+        assert 0 <= float(r["submit_s"]) <= float(r["start_s"])
+        if r["layout"] != "stream" or phase == "a":
+            assert float(r["submit_s"]) == 0
         assert all(
             cases[phase, i][f] == r[f]
             for f in ["source_sha256", "test_sha256", "module"]
@@ -92,6 +98,12 @@ def check(directory):
         assert float(r["elapsed_s"]) > 0
         if mode != "native":
             assert r["tool_sha256"] == meta[mode]["settings"]["tool_sha256"]
+            assert r["state_key"]
+        else:
+            assert not r["tool_sha256"] and not r["state_key"]
+        assert int(r["evictions"]) == len(
+            [k for k in r["evicted_keys"].split("|") if k]
+        )
         groups[key].append(r)
         if r["problems"]:
             assert int(r["status"]) != 0
@@ -175,10 +187,28 @@ def check(directory):
         assert abs(number(all_rows, "cpu_s") - summary["cpu_s"]) < 0.001
         assert abs(number(spans, "elapsed_s") - summary["elapsed_s"]) < 0.001
         assert summary["successes"] == 20 * len(phases)
+        if settings["layout"] == "stream":
+            assert len(spans) == 1 and spans[0]["round"] == "all"
+            for i in range(1, 21):
+                for before, after in itertools.pairwise(phases):
+                    assert float(successful[mode, before, i]["finish_s"]) <= float(
+                        successful[mode, after, i]["submit_s"]
+                    )
+        else:
+            width = settings["wave_width"]
+            expected = [
+                (n // width + 1, phase, min(width, 20 - n))
+                for n in range(0, 20, width)
+                for phase in phases
+            ]
+            assert [
+                (int(s["window"]), s["round"], int(s["agents"])) for s in spans
+            ] == expected
         for p in phases:
             for i in range(1, 21):
                 k = (mode, p, i)
                 r = successful[k]
+                assert len({v["submit_s"] for v in groups[k]}) == 1
                 assert int(r["attempt"]) == len(groups[k])
                 assert sorted(int(t["attempt"]) for t in groups[k]) == list(
                     range(1, len(groups[k]) + 1)
@@ -281,6 +311,7 @@ def check(directory):
                     graph_hits=int(number(rows, "graph_hits")),
                     graph_evaluations=int(number(rows, "graph_evaluations")),
                     evictions=int(number(rows, "evictions")),
+                    protected=int(number(rows, "protected")),
                     bundles=int(number(wins, "bundles")),
                     passed=int(number(wins, "passed")),
                     skipped=int(number(wins, "skipped")),

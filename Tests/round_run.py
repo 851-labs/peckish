@@ -10,6 +10,8 @@ import time
 from codevisor_bench import CONTROL, TOOL, digest, match, parse
 from verify_codevisor import ALL, BUNDLES, count, events, fingerprint
 
+MINIMUM_FREE_GIB = 12
+
 COMMANDS = {
     "native": CONTROL,
     "full": [str(TOOL), "codevisor", "--base", "HEAD", "--full"],
@@ -26,7 +28,7 @@ def env_for(folder):
         PECKISH_BUDGET="14",
         PECKISH_JOBS="7",
         PECKISH_KEEP="16",
-        PECKISH_MIN_FREE_GIB="16",
+        PECKISH_MIN_FREE_GIB=str(MINIMUM_FREE_GIB),
         PECKISH_LOCATION="auto",
     )
 

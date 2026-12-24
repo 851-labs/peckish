@@ -30,7 +30,8 @@ def check_main(root, name):
         assert cfg["layout"] == name and cfg["rounds"] == "abcd"
         assert cfg["agent_count"] == 20 and cfg["workers"] == 2
         assert cfg["revision"] == REVISION
-        assert cfg["wave_width"] == (4 if name == "waves" else 20)
+        assert cfg["wave_width"] in ((2, 4) if name == "waves" else (20,))
+    assert len({r["settings"]["wave_width"] for r in meta.values()}) == 1
     stats = check(path)
     failed = {
         (r["mode"], r["label"]): r for r in read(path / "attempts.csv") if r["problems"]
@@ -214,7 +215,7 @@ def check_mixed(path, reference, tool):
 
 
 def clean_waves(path):
-    # A sensitivity check only. Exclude a complete four-agent interval
+    # A sensitivity check only. Exclude a complete matched interval
     # from *all* three arms if any of them had a retry there. Never try
     # subtracting an individual wall time from an overlapping interval.
     periods = read(path / "periods.csv")

@@ -69,7 +69,18 @@ def validate_raw(path, item, row, plan, durations=None):
     assert digest(stream) == row["test_log_sha256"]
     report = caller.read_text(errors="replace")
     if durations is not None:
-        row["evictions"] = report.count("[peckish] Evicted Swift state ·")
+        row["protected"] = report.count(
+            "[peckish] Kept recently used or requested Swift state"
+        )
+        evicted = re.findall(
+            r"\[peckish\] Evicted Swift state · ([a-f0-9]{12})", report
+        )
+        row["evictions"] = len(evicted)
+        row["evicted_keys"] = "|".join(evicted)
+        action = re.search(
+            r"\[peckish\] Location · shared · [^\n]+ · ([a-f0-9]{12})", report
+        )
+        row["state_key"] = action[1] if action else ""
     raw = stream.read_text(errors="replace")
     for unit in ("user", "sys", "real"):
         m = re.search("^" + unit + r"\s+(\d+(?:\.\d+)?)\s*$", report, re.MULTILINE)

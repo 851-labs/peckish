@@ -25,7 +25,7 @@ from codevisor_bench import (
     write_csv,
 )
 from codevisor_changes import REVISION
-from round_run import COMMANDS, attempt, print_result
+from round_run import COMMANDS, MINIMUM_FREE_GIB, attempt, print_result
 from round_workload import AGENTS, ROUNDS, get, install
 from sample_builds import snapshot
 
@@ -143,7 +143,7 @@ class Trial:
             "workers": 2,
             "jobs": "native" if self.control else 7,
             "keep_per_worker": None if self.control else 16,
-            "minimum_free_gib": None if self.control else 16,
+            "minimum_free_gib": None if self.control else MINIMUM_FREE_GIB,
             "wave_width": self.group if self.layout == "waves" else 20,
             "versions": versions(),
             "start": time.time(),

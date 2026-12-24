@@ -103,17 +103,34 @@ struct CodevisorStore {
     let raw = ProcessInfo.processInfo.environment["PECKISH_MIN_FREE_GIB"].flatMap(UInt64.init) ?? 8
     return min(raw, 1024) * 1024 * 1024 * 1024
   }
-  private func trim() throws {
-    var list = try all()
-    if present(privateSlot), list.count + 1 >= keep || freeBytes() < reserve {
-      try fm.removeItem(at: privateSlot)
+  private var retention: CodevisorRetention {
+    CodevisorRetention(keep: keep, reserve: reserve)
+  }
+
+  private func trim(allocating: Bool) throws {
+    var list = try all().map { ($0, state($0.key)) }
+    if let record = read(retry) {
+      list.append((record, privateSlot))
+      list.sort { $0.0.finished > $1.0.finished }
     }
-    while let last = list.last,
-      list.count >= keep || freeBytes() < reserve
-    {
-      try fm.removeItem(at: state(last.key))
-      list.removeAll { $0.key == last.key }
-      note("[peckish] Evicted Swift state · \(last.key.prefix(12))")
+    let policy = retention
+    let pool = lane.deletingLastPathComponent()
+    while !list.isEmpty {
+      let free = freeBytes()
+      guard free < policy.reserve || list.count >= keep else { break }
+      let index = policy.victim(
+        owners: list.map { $0.0.worktree }, free: free, allocating: allocating
+      ) {
+        $0 != agent && CodevisorRetention.requested($0, in: pool)
+      }
+      guard let index else {
+        note("[peckish] Kept recently used or requested Swift state under disk pressure")
+        break
+      }
+      let (info, path) = list.remove(at: index)
+      try fm.removeItem(at: path)
+      let reason = list.count + 1 >= keep ? "retention limit" : "free space"
+      note("[peckish] Evicted Swift state · \(info.key.prefix(12)) · \(reason)")
     }
   }
 
@@ -212,7 +229,7 @@ struct CodevisorStore {
   private func pendingRetry() throws -> Record? {
     guard present(privateSlot) else { return nil }
     guard let record = read(retry),
-      record.worktree == agent ? record.key == key : keep > 1 && freeBytes() >= reserve
+      record.worktree == agent ? record.key == key : keep > 1 && freeBytes() >= retention.low
     else {
       try fm.removeItem(at: privateSlot)
       return nil
@@ -269,7 +286,7 @@ struct CodevisorStore {
       note("[peckish] Ignored damaged snapshot · \(desired.key.prefix(12))")
     }
     if active.worktree == agent { return ("incremental", "resumed worktree") }
-    try trim()
+    try trim(allocating: true)
     if keep > 1, freeBytes() >= reserve, try fork(active) {
       return ("incremental", "forked build")
     }
@@ -287,7 +304,7 @@ struct CodevisorStore {
         for record in try all() where record.key == key || record.worktree == agent {
           try fm.removeItem(at: state(record.key))
         }
-        try trim()
+        try trim(allocating: false)
       }
     } else {
       note("[peckish] No compatible Swift Build snapshot layout · rolling state only")

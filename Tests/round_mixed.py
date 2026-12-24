@@ -23,7 +23,8 @@ def mixed(lab, tag, out):
     items = get(lab)
     scratch = lab / "round-runs" / tag
     scratch.mkdir()
-    safe_to_run(lab, 16)
+    # This small affected-target probe needs one additional shared build.
+    safe_to_run(lab, 10)
     rows = []
     periods = []
     info = {
