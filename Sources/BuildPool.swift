@@ -10,7 +10,7 @@ private func copyBuildTree(_ src: URL, _ dst: URL) -> Bool {
   return copyfile(src.path, dst.path, nil, flags) == 0
 }
 
-private func locked<T>(_ url: URL, _ block: () throws -> T) throws -> T {
+func locked<T>(_ url: URL, _ block: () throws -> T) throws -> T {
   let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
   guard fd >= 0 else { throw Failure("Cannot open build lock at \(url.path).") }
   defer { close(fd) }
@@ -156,7 +156,9 @@ struct BuildPool {
 
   init(_ request: BuildRequest) throws {
     self.request = request
-    let repo = try Repo(requirePackage: request.action != "pool" && request.xcode == nil)
+    let repo = try Repo(
+      requirePackage: !["pool", "plan", "codevisor"].contains(request.action)
+        && request.xcode == nil)
     self.repo = repo
     self.agent = String(
       digest(Data((repo.root.path + (request.xcode?.scope ?? "")).utf8)).prefix(32))
@@ -197,6 +199,57 @@ struct BuildPool {
       try Data(String(chosen).utf8).write(to: pinned, options: .atomic)
       return workers[chosen]
     }
+  }
+
+  // Prefer the exact worktree when it was the last successful client on an
+  // idle worker. For a new checkout, try a warm worker before an empty one.
+  // Try every worker before waiting so a long test cannot block a free slot.
+  private func codevisorWorkers() -> [Lane] {
+    var own = [Lane]()
+    var warm = [Lane]()
+    var empty = [Lane]()
+    for lane in lanes {
+      let state = lane.dir.item("codevisor")
+      guard present(state.item("context")) else {
+        empty.append(lane)
+        continue
+      }
+      if (try? String(contentsOf: state.item("last-worktree"), encoding: .utf8)) == agent {
+        own.append(lane)
+      } else {
+        warm.append(lane)
+      }
+    }
+    return own + warm + empty
+  }
+
+  private func withCodevisorWorker(_ body: (Lane) throws -> Int32) throws -> Int32 {
+    let (lane, fd) = try locked(root.item("codevisor-routing.lock")) { () throws -> (Lane, Int32) in
+      let workers = codevisorWorkers()
+      var reported = false
+      while true {
+        try requireActiveBuild()
+        for lane in workers {
+          let fd = open(lane.lock.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+          guard fd >= 0 else { throw Failure("Cannot open \(lane.name) lock.") }
+          if flock(fd, LOCK_EX | LOCK_NB) == 0 { return (lane, fd) }
+          let reason = errno
+          close(fd)
+          guard reason == EWOULDBLOCK || reason == EINTR else {
+            throw Failure("Cannot reserve a build worker.")
+          }
+        }
+        if !reported {
+          note("[peckish] Queued for worker availability.")
+          reported = true
+        }
+        usleep(50_000)
+      }
+    }
+    defer { close(fd) }
+    try requireActiveBuild()
+    note("[peckish] Worker acquired · \(lane.name) · \(timeMS()) ms since launch")
+    return try body(lane)
   }
 
   // Export the complete product directory to preserve relative resources
@@ -246,57 +299,64 @@ struct BuildPool {
     -> Int32
   {
     try locked(lane.lock) {
-      let start = timeMS()
-      let generation = inputs.context + "-" + compiler.key
-      if start > 500 {
-        guard let current = try? BuildInputs(repo: repo, configuration: request.configuration),
-          current.revision == inputs.revision
-        else { throw ChangedDuringBuild() }
-      }
-      let strategy = try lane.restore(id, context: generation, inputs: inputs)
-      var committed = false
-      defer {
-        if !committed && present(lane.live) { try? FileManager.default.removeItem(at: lane.live) }
-      }
-      let changed = try inputs.install(in: lane.project)
-      let ready = timeMS()
-      try requireActiveBuild()
-      let origin: String
-      switch strategy {
-      case "cold": origin = "starting a fresh build"
-      case "clone-identical": origin = "starting from a saved build with matching inputs"
-      case "clone": origin = "starting from a similar saved build"
-      case "resume-unchanged": origin = "continuing this worktree’s build with unchanged inputs"
-      default: origin = "continuing this worktree’s build"
-      }
-      let files = changed == 1 ? "file" : "files"
-      note("[peckish] \(lane.name) · \(origin) · \(changed) \(files) updated")
-      if request.verbose {
-        let cache = compiler.caching.isEmpty ? "incremental" : "incremental+CAS"
-        note(
-          "[peckish] \(strategy) · \(cache) · \(inputs.count) inputs · \(inputs.revision.prefix(12)) · wait+scan \(start) ms · setup \(ready-start) ms"
-        )
-      }
-      let code = try runBuild(request.arguments(compiler.caching), in: lane.project)
-      guard code == 0 else {
-        // Keep failed attempts private to this worktree. Never seed another job
-        // with a failed result. Abnormal termination discards the live copy.
-        if code > 0 && code < 128, id != "seed" {
-          try lane.save(id, context: generation, inputs: inputs, request: request, success: false)
-          committed = true
+      try MachineScheduler().withBudget(request.jobs, label: "SwiftPM " + request.action) {
+        let start = timeMS()
+        let generation = inputs.context + "-" + compiler.key
+        if start > 500 {
+          guard let current = try? BuildInputs(repo: repo, configuration: request.configuration),
+            current.revision == inputs.revision
+          else { throw ChangedDuringBuild() }
         }
-        return code
+        let strategy = try lane.restore(id, context: generation, inputs: inputs)
+        var committed = false
+        defer {
+          if !committed && present(lane.live) { try? FileManager.default.removeItem(at: lane.live) }
+        }
+        let plan =
+          try request.affected
+          ? DependencyGraph.plan(
+            repo: repo, prefix: "", delta: SourceDelta(repo: repo, ref: request.base))
+          : nil
+        let changed = try inputs.installChecked(in: lane.project, selection: plan)
+        let ready = timeMS()
+        try requireActiveBuild()
+        let origin: String
+        switch strategy {
+        case "cold": origin = "starting a fresh build"
+        case "clone-identical": origin = "starting from a saved build with matching inputs"
+        case "clone": origin = "starting from a similar saved build"
+        case "resume-unchanged": origin = "continuing this worktree’s build with unchanged inputs"
+        default: origin = "continuing this worktree’s build"
+        }
+        let files = changed == 1 ? "file" : "files"
+        note("[peckish] \(lane.name) · \(origin) · \(changed) \(files) updated")
+        if request.verbose {
+          let cache = compiler.caching.isEmpty ? "incremental" : "incremental+CAS"
+          note(
+            "[peckish] \(strategy) · \(cache) · \(inputs.count) inputs · \(inputs.revision.prefix(12)) · wait+scan \(start) ms · setup \(ready-start) ms"
+          )
+        }
+        let code = try runBuild(request.arguments(compiler.caching), in: lane.project)
+        guard code == 0 else {
+          // Keep failed attempts private to this worktree. Never seed another job
+          // with a failed result. Abnormal termination discards the live copy.
+          if code > 0 && code < 128, id != "seed" {
+            try lane.save(id, context: generation, inputs: inputs, request: request, success: false)
+            committed = true
+          }
+          return code
+        }
+        guard let now = try? BuildInputs(repo: repo, configuration: request.configuration),
+          now.revision == inputs.revision
+        else { throw ChangedDuringBuild() }
+        if request.action == "build" { try publish(lane.project) }
+        try lane.save(id, context: generation, inputs: inputs, request: request, success: true)
+        committed = true
+        note(
+          "[peckish] \(request.action) finished · \(timeMS()-ready) ms including SwiftPM · total \(timeMS()) ms"
+        )
+        return 0
       }
-      guard let now = try? BuildInputs(repo: repo, configuration: request.configuration),
-        now.revision == inputs.revision
-      else { throw ChangedDuringBuild() }
-      if request.action == "build" { try publish(lane.project) }
-      try lane.save(id, context: generation, inputs: inputs, request: request, success: true)
-      committed = true
-      note(
-        "[peckish] \(request.action) finished · \(timeMS()-ready) ms including SwiftPM · total \(timeMS()) ms"
-      )
-      return 0
     }
   }
 
@@ -314,7 +374,9 @@ struct BuildPool {
       try validate()
       let start = timeMS()
       note("[peckish] \(lane.name) · wait+scan \(start) ms · worktree-specific DerivedData")
-      let code = try selection.run(request, at: repo.root, root: root, state: state)
+      let code = try MachineScheduler().withBudget(request.jobs, label: "Xcode " + request.action) {
+        try selection.run(request, at: repo.root, root: root, state: state)
+      }
       if code != 0 { return code }
       try validate()
       if request.action == "build" {
@@ -341,14 +403,49 @@ struct BuildPool {
     }
     if request.action == "pool" {
       print("Cache \(root.path)")
+      try MachineScheduler().report()
       for lane in lanes {
         let n = try lane.states().count
         let label = n == 1 ? "build" : "builds"
-        print("\(lane.name) · \(lane.status) · \(n) saved SwiftPM \(label)")
+        let cv =
+          present(lane.dir.item("codevisor/busy"))
+          ? " · Codevisor in progress or interrupted"
+          : present(lane.dir.item("codevisor/context")) ? " · Codevisor warm" : ""
+        print("\(lane.name) · \(lane.status) · \(n) saved SwiftPM \(label)\(cv)")
       }
       return 0
     }
     forwardBuildSignals()
+    if request.action == "plan" {
+      let prefix = present(repo.root.item("Package.swift")) ? "" : "packages/swift"
+      guard present(repo.root.item(prefix).item("Package.swift")) else {
+        throw Failure("Run plan at a SwiftPM package root or the Codevisor repository root.")
+      }
+      let plan = try MachineScheduler().withBudget(1, label: "SwiftPM dependency graph") {
+        let delta = try SourceDelta(repo: repo, ref: request.base)
+        return try DependencyGraph.plan(
+          repo: repo, prefix: prefix, delta: delta, full: request.full)
+      }
+      if request.machineReadable {
+        print(String(decoding: try json(plan), as: UTF8.self))
+      } else {
+        print("Changed targets · " + plan.changedTargets.joined(separator: ", "))
+        print(plan.summary)
+        print("Build dependencies included · \(plan.buildTargets.count) local targets")
+      }
+      return 0
+    }
+    if request.action == "codevisor" {
+      let submission = try SourceDelta(repo: repo, ref: request.base, watch: true)
+      return try locked(root.item(agent + ".lock")) {
+        try withCodevisorWorker { lane in
+          try CodevisorBuild(
+            repo: repo, request: request, lane: lane.dir, current: submission, agent: agent
+          )
+          .run()
+        }
+      }
+    }
     if let xcode = request.xcode {
       let snapshot = try BuildInputs(
         repo: repo, configuration: request.configuration, manifest: xcode.manifest)

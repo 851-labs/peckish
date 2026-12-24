@@ -4,11 +4,16 @@ import Foundation
 private let usage = """
   Peckish · Swift builds and tests shared across Git worktrees
     peckish test [--filter EXPR] [-v]                 Build, link and run tests
+    peckish test --affected [--base REF]            Test targets affected by a Git diff
+    peckish plan [--base REF] [--json]              Show the SwiftPM test and build scope
+    peckish codevisor [--base REF] [--full]         Run Codevisor's Swift checks
+                    [--tests-only]                  Omit formatting and lint
     peckish build [--product NAME | --target NAME]   Build and export products
     peckish build --build-tests                      Build the test bundles
     peckish products                                Show your exported product directory
     peckish warm                                    Prebuild test bundles without running them
     peckish pool                                    Show cache and workers
+    peckish machine                                 Show machine reservations
 
   SwiftPM runs at the package root. Each worker starts from a saved build when
   available. SwiftPM checks what needs rebuilding. Tests run on every request.
@@ -18,8 +23,10 @@ private let usage = """
     peckish build --workspace App.xcworkspace --scheme App
 
   Use -c debug or -c release. Use the same project and scheme for products.
-  Defaults are two workers, four requested jobs each and 16 SwiftPM states per worker.
-  Configure PECKISH_WORKERS, PECKISH_JOBS, PECKISH_KEEP and PECKISH_HOME.
+  By default two workers share the machine budget. SwiftPM and Xcode request four
+  jobs. Codevisor divides the budget across workers. The base defaults to HEAD.
+  Use --full for all Codevisor test bundles, including unaffected targets.
+  Configure PECKISH_BUDGET, PECKISH_WORKERS, PECKISH_JOBS, PECKISH_KEEP and PECKISH_HOME.
   PECKISH_COMPILER_CACHE=off disables compiler cache flags.
 
   Optional diagnostics only
@@ -37,9 +44,13 @@ private func serve(_ repo: Repo, _ endpoint: Endpoint, target: String, jobs: Int
   try repo.ensureBase(base)
   let spec = try repo.describe(target)
   note("Preparing \(target) once with SwiftPM…")
-  try command(
-    "/usr/bin/xcrun", ["swift", "build", "-j", String(jobs), "--target", target], at: repo.root,
-    forward: true)
+  let scheduler = try MachineScheduler()
+  let n = min(jobs, scheduler.capacity)
+  _ = try scheduler.withBudget(n, label: "SwiftPM diagnostics setup") {
+    try command(
+      "/usr/bin/xcrun", ["swift", "build", "-j", String(n), "--target", target], at: repo.root,
+      forward: true)
+  }
   try repo.ensureBase(base)
   guard Set(spec.files).count == spec.files.count else {
     throw Failure("Duplicate source paths in target.")
@@ -124,6 +135,10 @@ private func run() throws -> Answer? {
     return nil
   }
   guard let action = args.first else { return nil }
+  if args == ["machine"] {
+    try MachineScheduler().report()
+    return nil
+  }
   if action == "serve" {
     guard args.count == 3 || args.count == 5, args[1] == "--target", !args[2].hasPrefix("-"),
       args.count == 3 || args[3] == "--jobs", let jobs = Int(args.count == 5 ? args[4] : "4"),
@@ -156,7 +171,7 @@ _ = clockStart
 signal(SIGPIPE, SIG_IGN)
 let buildArguments = Array(CommandLine.arguments.dropFirst())
 if let action = buildArguments.first,
-  ["build", "test", "warm", "products", "pool"].contains(action)
+  ["build", "test", "warm", "products", "pool", "plan", "codevisor"].contains(action)
 {
   do {
     let code = try BuildPool(BuildRequest(buildArguments)).run()

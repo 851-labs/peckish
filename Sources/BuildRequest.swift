@@ -10,11 +10,17 @@ struct BuildRequest {
   var swiftArguments = [String]()
   var verbose = false
   var xcode: XcodeSelection?
+  var affected = false
+  var base = "HEAD"
+  var full = false
+  var machineReadable = false
+  var testOnly = false
 
   init(_ args: [String]) throws {
-    guard let first = args.first, ["build", "test", "warm", "pool", "products"].contains(first)
+    guard let first = args.first,
+      ["build", "test", "warm", "pool", "products", "plan", "codevisor"].contains(first)
     else {
-      throw Failure("Expected build, test, warm, pool or products.")
+      throw Failure("Expected build, test, warm, pool, products, plan or codevisor.")
     }
     action = first
     func value(_ name: String, _ fallback: Int, _ range: ClosedRange<Int>) throws -> Int {
@@ -24,16 +30,39 @@ struct BuildRequest {
       }
       return n
     }
-    jobs = try value("PECKISH_JOBS", 4, 1...128)
     lanes = try value("PECKISH_WORKERS", 2, 1...16)
+    let budget = try MachineScheduler.configuredBudget()
+    let preferred = first == "codevisor" ? min(128, max(1, budget / lanes)) : 4
+    jobs = try min(value("PECKISH_JOBS", preferred, 1...128), budget)
     keep = try value("PECKISH_KEEP", 16, 1...256)
     var it = args.dropFirst().makeIterator()
     var selected = 0
+    var hasBase = false
     var container: String?
     var scheme: String?
     var tests = [String]()
     while let flag = it.next() {
       switch flag {
+      case "--affected":
+        guard first == "test" else { throw Failure("Use peckish test --affected.") }
+        affected = true
+      case "--base":
+        guard !hasBase, let revision = it.next(), !revision.isEmpty, !revision.hasPrefix("-") else {
+          throw Failure("Expected a Git revision after --base.")
+        }
+        hasBase = true
+        base = revision
+      case "--json":
+        guard first == "plan" else { throw Failure("Use peckish plan --json.") }
+        machineReadable = true
+      case "--full":
+        guard first == "codevisor" || first == "plan" else {
+          throw Failure("Use --full with codevisor or plan.")
+        }
+        full = true
+      case "--tests-only":
+        guard first == "codevisor" else { throw Failure("Use --tests-only with codevisor.") }
+        testOnly = true
       case "--project", "--workspace":
         guard container == nil, let name = it.next(),
           name.hasSuffix(flag == "--project" ? ".xcodeproj" : ".xcworkspace"),
@@ -89,7 +118,19 @@ struct BuildRequest {
           "Unsupported pooled option \(flag). Use the original build command for custom flags.")
       }
     }
+    if hasBase && !affected && first != "codevisor" && first != "plan" {
+      throw Failure("Use --base with plan, codevisor, or test --affected.")
+    }
+    if ["plan", "codevisor"].contains(first), configuration != "debug" {
+      throw Failure("This command uses the debug configuration.")
+    }
+    if affected && (swiftArguments.contains("--filter") || swiftArguments.contains("--skip")) {
+      throw Failure("Choose automatic target selection or an explicit test filter.")
+    }
     if container != nil || scheme != nil || !tests.isEmpty {
+      guard !affected, !["plan", "codevisor"].contains(first) else {
+        throw Failure("Automatic target selection requires SwiftPM.")
+      }
       guard let container, let scheme else {
         throw Failure("Specify --project or --workspace together with --scheme for macOS builds.")
       }
@@ -154,9 +195,12 @@ struct Toolchain {
 
 // The subprocess inherits the caller's environment and stdio. Always let
 // the build system validate its incremental state, even on exact snapshot hits.
-func runBuild(_ args: [String], in project: URL) throws -> Int32 {
+func runBuild(
+  _ args: [String], in project: URL, via program: String = "/usr/bin/xcrun",
+  requireTestRun: Bool = false
+) throws -> Int32 {
   let process = Process()
-  process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+  process.executableURL = URL(fileURLWithPath: program)
   process.currentDirectoryURL = project
   process.arguments = args
   var env = ProcessInfo.processInfo.environment
@@ -166,10 +210,12 @@ func runBuild(_ args: [String], in project: URL) throws -> Int32 {
   process.standardOutput = FileHandle.standardOutput
   let stderrPipe = Pipe()
   process.standardError = stderrPipe
+  if requireTestRun { process.standardOutput = stderrPipe }
   let done = DispatchSemaphore(value: 0)
   process.terminationHandler = { _ in done.signal() }
   try process.run()
-  activeBuildPID = process.processIdentifier
+  let child = process.processIdentifier
+  activeBuildPID = getpgid(child) == child ? -child : child
   defer { activeBuildPID = 0 }
   if askedToStop != 0 { _ = Darwin.kill(activeBuildPID, askedToStop) }
   // SwiftPM can report success on an empty filter. Forward output as it arrives
@@ -177,11 +223,22 @@ func runBuild(_ args: [String], in project: URL) throws -> Int32 {
   let empty = Data("warning: No matching test cases were run".utf8)
   var tail = Data()
   var noTests = false
+  var sawTestRun = false
   while true {
     let chunk = stderrPipe.fileHandleForReading.availableData
     if chunk.isEmpty { break }
-    try? FileHandle.standardError.write(contentsOf: chunk)
-    if !noTests {
+    let destination = requireTestRun ? FileHandle.standardOutput : FileHandle.standardError
+    try? destination.write(contentsOf: chunk)
+    if requireTestRun && !sawTestRun {
+      let window = tail + chunk
+      if window.range(of: Data("Test run with ".utf8)) != nil {
+        sawTestRun =
+          String(decoding: window, as: UTF8.self).range(
+            of: #"Test run with [1-9][0-9]* tests? (in [0-9]+ suites? )?passed "#,
+            options: .regularExpression) != nil
+      }
+      tail = Data(window.suffix(128))
+    } else if !requireTestRun && !noTests {
       let window = tail + chunk
       noTests = window.range(of: empty) != nil
       tail = Data(window.suffix(empty.count - 1))
@@ -189,6 +246,10 @@ func runBuild(_ args: [String], in project: URL) throws -> Int32 {
   }
   done.wait()
   if askedToStop != 0 { return 128 + askedToStop }
+  if process.terminationStatus == 0 && requireTestRun && !sawTestRun {
+    note("[peckish] Codevisor reported no completed Swift tests.")
+    return 4
+  }
   if process.terminationStatus == 0 && args.starts(with: ["swift", "test"]) && noTests {
     note("[peckish] No matching tests ran. Check the test filter.")
     return 4
@@ -205,7 +266,7 @@ func forwardBuildSignals() {
     signal(value) { sig in
       askedToStop = sig
       let pid = activeBuildPID
-      if pid > 0 { _ = Darwin.kill(pid, sig) }
+      if pid != 0 && pid != -1 { _ = Darwin.kill(pid, sig) }
     }
   }
 }

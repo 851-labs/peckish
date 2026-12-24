@@ -17,7 +17,14 @@ let protocolID = 1
 let clockStart = ProcessInfo.processInfo.systemUptime
 func timeMS() -> Int { Int((ProcessInfo.processInfo.systemUptime - clockStart) * 1000) }
 func digest(_ bytes: Data) -> String {
-  SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+  let alphabet = Array("0123456789abcdef".utf8)
+  var result = [UInt8]()
+  result.reserveCapacity(64)
+  for b in SHA256.hash(data: bytes) {
+    result.append(alphabet[Int(b >> 4)])
+    result.append(alphabet[Int(b & 15)])
+  }
+  return String(decoding: result, as: UTF8.self)
 }
 
 func json<T: Encodable>(_ x: T) throws -> Data {
