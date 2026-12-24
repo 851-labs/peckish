@@ -1,0 +1,40 @@
+# Built by build.sh
+/peckish
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.dSYM/
+*.profraw
+*.profdata
+*.o
+*.a
+*.dylib
+*.swiftmodule
+*.swiftinterface
+
+# Benchmarks run in disposable checkouts outside the source tree.
+/work/
+/lab/
+/round-runs/
+/store/
+/wt/
+/node_modules/
+*.log
+*.zip
+*.tar.gz
+
+# Local configuration and tools
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.key
+.DS_Store
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
