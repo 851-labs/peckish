@@ -46,7 +46,7 @@ ALL = set(BUNDLES.values())
 assert len(ALL) == 22
 
 
-def events(log):
+def events(log, durations=None):
     # The parallel helper can interleave a parameter value containing a
     # newline with the next Swift Testing record. Start a new record at the
     # macOS start, success or skip glyph even mid-line. Keep every test name,
@@ -66,6 +66,13 @@ def events(log):
         anchor = next(iter(anchors))
         key = (BUNDLES[anchor], anchor)
         assert key not in entries
+        if durations is not None:
+            times = re.findall(
+                r"Test run with \d+ tests? (?:in \d+ suites? )?passed after ([0-9.]+) seconds?\.",
+                chunk,
+            )
+            assert len(times) == 1, (key, "missing or duplicate invocation time")
+            durations[key] = float(times[0])
         passed = Counter(
             re.findall(
                 r"^.\s+Test (?!run with )(.+?) passed after [0-9.]+ seconds?\.$", chunk, re.M

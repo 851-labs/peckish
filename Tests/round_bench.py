@@ -115,9 +115,12 @@ class Trial:
         self.resume = args.resume
         self.windows = args.windows
         self.hold_first_pair = args.hold_first_pair
+        self.pause_below = args.pause_below
+        if self.pause_below:
+            assert self.layout == "waves"
         if args.hold_first_pair:
             assert self.layout == "waves" and self.mode == "native"
-            assert self.windows == 1 and not self.resume
+            assert self.windows == 1
         self.directory = lab / "round-runs" / args.tag
         self.directory.mkdir(parents=True, exist_ok=args.resume)
         self.tool = digest(TOOL)
@@ -164,6 +167,8 @@ class Trial:
             self.rows = json.loads((self.directory / "checkpoint.json").read_text())[
                 "rows"
             ]
+            if self.hold_first_pair:
+                assert len(self.periods) < len(ROUNDS)
             on_disk = {p.stem for p in self.directory.glob("*-try*.json")}
             assert on_disk == {r["label"] for r in self.rows}, (
                 "Incomplete stage needs a separate audit."
@@ -374,6 +379,17 @@ class Trial:
                     for phase in phases:
                         if phase in done:
                             continue
+                        # Pause only between complete intervals. Do not add a
+                        # charging break to the measured turnaround of a batch.
+                        if (
+                            self.pause_below
+                            and self.periods
+                            and power()[1] < self.pause_below
+                        ):
+                            print(
+                                "power checkpoint", len(self.rows), power(), flush=True
+                            )
+                            return
                         self.burst(agents, n // width + 1, phase)
                     if self.hold_first_pair:
                         # Optional follow-up using already-warm products after
@@ -422,6 +438,12 @@ if __name__ == "__main__":
         "--resume", action="store_true", help="Continue a completed wave checkpoint."
     )
     ap.add_argument("--windows", type=int, help="Stop at a safe wave boundary.")
+    ap.add_argument(
+        "--pause-below",
+        type=int,
+        default=0,
+        help="Stop after a completed wave interval below this battery percentage.",
+    )
     ap.add_argument(
         "--hold-first-pair",
         action="store_true",

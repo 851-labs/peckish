@@ -27,7 +27,40 @@ def read_json(file):
     return json.loads(file.read_text())
 
 
-def validate_raw(path, item, row, plan):
+def failed_attempts(path, rows):
+    records = []
+    for row in rows:
+        if not row["problems"]:
+            continue
+        label = row["label"]
+        log = path / (label + ".swift.log")
+        if not log.exists():
+            log = path / (label + ".log")
+        assert digest(log) == row["test_log_sha256"]
+        raw = log.read_text(errors="replace")
+        locations = set(
+            re.findall(r"recorded an issue at (?:.*?/)?([\w+.-]+\.swift:\d+:\d+)", raw)
+        )
+        bundles = set(re.findall(r"([A-Za-z0-9_]+Tests) failed or did not run", raw))
+        records.append(
+            {
+                "label": label,
+                "mode": row["mode"],
+                "agent": row["agent"],
+                "round": row["round"],
+                "exit_code": row["status"],
+                "cpu_s": row["cpu_s"],
+                "command_s": row["wall_s"],
+                "failed_bundles": "|".join(sorted(bundles)),
+                "reported_issues": "|".join(sorted(locations)),
+                "bundle_timeout": "ran past 10 min" in raw,
+                "log_sha256": row["test_log_sha256"],
+            }
+        )
+    return records
+
+
+def validate_raw(path, item, row, plan, durations=None):
     label = row["label"]
     caller = path / (label + ".log")
     native_log = row["mode"] == "native" or row["reason"] == "native full check"
@@ -52,12 +85,45 @@ def validate_raw(path, item, row, plan):
     assert "Build complete!" in raw
     assert "codevisor-net build:swift a3e05aa4b32d4061: reusing the shared build" in raw
     assert re.findall(r"^PECKISH-WITNESS-.*$", raw, re.MULTILINE) == [item["witness"]]
-    ran = events(raw)
+    ran = events(raw, durations)
     subset = set(plan["tests"]) if row["mode"] == "affected" else ALL
     assert set(ran) == {(b, a) for a, b in BUNDLES.items() if b in subset}
     assert count(ran) == (int(row["passed"]), int(row["skipped"]))
     assert fingerprint(ran) == row["test_event_sha256"]
     return ran
+
+
+def save_test_times(scratch, rows, out):
+    table = []
+    for r in rows:
+        if r["problems"]:
+            continue
+        log = scratch / (r["label"] + ".swift.log")
+        if not log.exists():
+            log = scratch / (r["label"] + ".log")
+        assert digest(log) == r["test_log_sha256"]
+        durations = {}
+        ran = events(log.read_text(errors="replace"), durations)
+        assert fingerprint(ran) == r["test_event_sha256"]
+        longest = max(durations, key=durations.get)
+        table.append(
+            {
+                "label": r["label"],
+                "mode": r["mode"],
+                "agent": r["agent"],
+                "round": r["round"],
+                "command_s": r["wall_s"],
+                "swiftpm_build_s": r["swiftpm_build_s"],
+                "serial_core_mac_s": durations.get(
+                    ("CodevisorCoreMacTests", "ControlLeaseTests"), ""
+                ),
+                "longest_bundle": longest[0],
+                "longest_invocation_anchor": longest[1],
+                "longest_invocation_s": durations[longest],
+                "test_log_sha256": r["test_log_sha256"],
+            }
+        )
+    write_csv(out / "test-durations.csv", table)
 
 
 def summarize_raw(lab, tags, out):
@@ -70,6 +136,7 @@ def summarize_raw(lab, tags, out):
     periods = []
     resources = []
     attempts = {}
+    failures = []
     for path in paths:
         info = read_json(path / "settings.json")
         mode = info["mode"]
@@ -87,6 +154,7 @@ def summarize_raw(lab, tags, out):
             < 0.001
         )
         attempts[mode] = rows
+        failures.extend(failed_attempts(path, rows))
         periods.extend(period)
         metadata[mode] = {"settings": info, "summary": completion}
         for sample_file in sorted(path.glob("resources*.csv")):
@@ -167,7 +235,8 @@ def summarize_raw(lab, tags, out):
             assert sum(not r["problems"] for r in runs) == 1
             for r in runs:
                 try:
-                    ran = validate_raw(locations[mode], item, r, plans[i])
+                    durations = {}
+                    ran = validate_raw(locations[mode], item, r, plans[i], durations)
                 except Exception as problem:
                     raise ValueError((mode, r["label"], str(problem))) from problem
             assert ran
@@ -191,6 +260,7 @@ def summarize_raw(lab, tags, out):
                         "agent": i,
                         "bundle": bundle,
                         "anchor": anchor,
+                        "runner_duration_s": durations[bundle, anchor],
                         "passed": sum(result[0].values()),
                         "skipped": sum(result[1].values()),
                         "names_sha256": fingerprint({(bundle, anchor): result}),
@@ -215,6 +285,8 @@ def summarize_raw(lab, tags, out):
                 }
             )
     write_csv(out / "attempts.csv", [r for rows in attempts.values() for r in rows])
+    if failures:
+        write_csv(out / "failures.csv", failures)
     write_csv(out / "periods.csv", periods)
     write_csv(out / "coverage.csv", observations)
     write_csv(out / "invocations.csv", invocations)
@@ -251,9 +323,38 @@ def local(lab, tag, out):
     assert all(v["native"] == v["local"] for v in groups.values())
     out.mkdir(parents=True, exist_ok=True)
     write_csv(out / "attempts.csv", rows)
+    save_test_times(path, rows, out)
+    if failures := failed_attempts(path, rows):
+        write_csv(out / "failures.csv", failures)
     for file in ["settings.json", "complete.json"]:
         shutil.copy2(path / file, out / file)
     summary = []
+    direct = []
+    for r in rows:
+        if (
+            not r["wave"].startswith("solo")
+            or r["problems"]
+            or (r["mode"] != "native" and r["reason"] != "native full check")
+        ):
+            continue
+        text = (path / (r["label"] + ".log")).read_text(errors="replace")
+        m = re.search(r"^Total\s+([0-9.]+)s\s*$", text, re.MULTILINE)
+        if m:
+            direct.append(
+                {
+                    "label": r["label"],
+                    "mode": r["mode"],
+                    "round": r["round"],
+                    "wall_s": r["wall_s"],
+                    "codevisor_total_s": m[1],
+                    "outside_reported_total_s": round(
+                        float(r["wall_s"]) - float(m[1]), 2
+                    ),
+                    "log_sha256": r["log_sha256"],
+                }
+            )
+    if len(direct) == 6:
+        write_csv(out / "dispatch.csv", direct)
     for name in ["solo", "pair"]:
         for mode in ["native", "local"]:
             group = [

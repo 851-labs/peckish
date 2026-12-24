@@ -10,12 +10,12 @@ import time
 from pathlib import Path
 
 from codevisor_bench import MARKER, TOOL, digest, verify, write_csv
-from codevisor_changes import REVISION
+from codevisor_changes import CASES, REVISION
 from object_evidence import LOCAL, objects
 from round_bench import clear_receipts, safe_to_run
 from round_evidence import read_json, validate_raw
 from round_run import attempt, print_result
-from round_workload import get, install, worktree
+from round_workload import AGENTS, get, worktree
 
 
 def inspect(root, selected):
@@ -38,7 +38,7 @@ def inspect(root, selected):
 def probe(lab, parent, tag, output, i, twin_index):
     assert (lab / MARKER).read_text().strip() == REVISION
     assert all(re.fullmatch("[a-z0-9_-]+", x) for x in (parent, tag))
-    assert 21 <= twin_index < 100
+    assert 21 <= twin_index < 99
     trial = lab / "round-runs" / parent
     info = read_json(trial / "settings.json")
     mode = info["mode"]
@@ -50,18 +50,34 @@ def probe(lab, parent, tag, output, i, twin_index):
     scratch = lab / "round-runs" / tag
     scratch.mkdir()
     (scratch / "pool").symlink_to(trial / "pool", target_is_directory=True)
-    item = get(lab)["c", i]
+    items = get(lab)
+    item = items["c", i]
     plan = read_json(lab / "plans" / f"{i:02}.json")
-    a = install(lab, item)
-    b = worktree(lab, twin_index)
-    for kind in ("production", "test"):
-        src, dst = a / item[kind], b / item[kind]
-        with dst.open("xb") as f:
-            f.write(src.read_bytes())
+    a, b = (worktree(lab, n) for n in (twin_index, twin_index + 1))
     for p in (a, b):
+        for kind in ("production", "test"):
+            src = lab / "edits/c" / f"{i:02}" / Path(item[kind]).name
+            with (p / item[kind]).open("xb") as f:
+                f.write(src.read_bytes())
         clear_receipts(p)
         verify(p, item)
         assert not (p / "packages/swift/.build").exists()
+    # Record the exact source objects already in use before either new
+    # checkout submits. The full worker can serve only one writer.
+    prior = {}
+    ids = {
+        hashlib.sha256(str(lab / "wt" / f"w{n:02}").encode()).hexdigest()[:32]: n
+        for n in AGENTS
+    }
+    for d in (trial / "pool").glob("v1/*/worker-*/codevisor"):
+        if not (d / "active.json").exists():
+            continue
+        previous = ids[read_json(d / "active.json")["worktree"]]
+        selection = read_json(lab / "plans" / f"{previous:02}.json")["buildTargets"]
+        files = inspect(d / "workspace", selection if mode == "affected" else None)
+        prior[d.parent.name.split("-")[-1]] = previous, files
+        (scratch / f"prior-{previous}.json").write_text(json.dumps(files))
+    assert prior
 
     def run(p):
         r = attempt(p, scratch, mode, item, plan, "duplicate-" + p.name, start)
@@ -89,14 +105,19 @@ def probe(lab, parent, tag, output, i, twin_index):
         scratch, item, rows[1], plan
     )
     before, after = (files for _, files in results)
+    previous, baseline = prior[str(rows[0]["worker"])]
+    features = {name + s for _, name, *_ in CASES for s in (".o", "Tests.o")}
+    for case, files in [(previous, baseline), (i, before)]:
+        expected = {items["c", case]["feature"] + s for s in (".o", "Tests.o")}
+        assert {Path(k).name for k in files} & features == expected
     assert before.keys() == after.keys()
-    assert {item["feature"] + s for s in (".o", "Tests.o")} <= {
-        Path(k).name for k in before
-    }
     records = [
         {
             "object": name,
             "project": "Codevisor" if name.startswith(LOCAL + "/") else "external",
+            "prior_identity_size_mtime": name in baseline
+            and old[:4] == baseline[name][:4],
+            "prior_sha256": baseline[name][5] if name in baseline else "",
             "same_identity_size_mtime": old[:4] == after[name][:4],
             "same_ctime": old[4] == after[name][4],
             "bytes": old[2],
@@ -113,6 +134,12 @@ def probe(lab, parent, tag, output, i, twin_index):
         "mode": mode,
         "agent": i,
         "phase": "c",
+        "prior_agent": previous,
+        "prior_objects": len(baseline),
+        "reused_from_prior": sum(
+            r["prior_identity_size_mtime"] and r["prior_sha256"] == r["first_sha256"]
+            for r in records
+        ),
         "matching_content": sum(
             r["first_sha256"] == r["second_sha256"] for r in records
         ),
