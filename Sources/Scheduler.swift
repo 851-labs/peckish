@@ -129,9 +129,20 @@ struct MachineScheduler {
     return false
   }
 
-  func withBudget<T>(_ requested: Int, idle: Int, label: String, _ body: (Int) throws -> T) throws
-    -> T
-  {
+  // Try the repository's unmodified native command only when it can take
+  // all its usual jobs immediately. Never wait at the head of the line to
+  // get this optimization. A peer or a queued request gets normal sharing.
+  func whenIdle<T>(_ requested: Int, label: String, _ body: () throws -> T) throws -> T? {
+    guard requested <= capacity else { return nil }
+    let decline: () -> T? = { nil }
+    return try withBudget(requested, idle: requested, label: label, ifBusy: decline) { _ in
+      try body()
+    }
+  }
+
+  func withBudget<T>(
+    _ requested: Int, idle: Int, label: String, ifBusy: (() -> T)? = nil, _ body: (Int) throws -> T
+  ) throws -> T {
     let weight = min(capacity, max(1, requested))
     var granted = weight
     let ticket =
@@ -165,6 +176,9 @@ struct MachineScheduler {
         let q = try inspect(except: name)
         guard q.used + weight <= q.capacity, q.waiting.first.map({ $0 > name }) ?? true
         else { return false }
+        if ifBusy != nil {
+          guard q.used == 0, q.waiting.isEmpty, try !hasPeers() else { return false }
+        }
         if idle > weight, q.used == 0, q.waiting.isEmpty, try !hasPeers() {
           granted = min(q.capacity, idle)
         }
@@ -178,6 +192,7 @@ struct MachineScheduler {
         return true
       }
       if admitted { break }
+      if let ifBusy { return ifBusy() }
       if !reported {
         note("[peckish] Waiting for shared machine capacity · \(label) · \(weight) jobs")
         reported = true

@@ -12,18 +12,24 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def snapshot(parent):
+def snapshot(parent, *, background=False):
     data = subprocess.check_output(
-        ["ps", "-A", "-c", "-o", "pid=,ppid=,rss=,comm="], text=True, errors="replace"
+        ["ps", "-A", "-c", "-o", "pid=,ppid=,rss=,%cpu=,comm="],
+        text=True,
+        errors="replace",
     )
     nodes = {}
     children = defaultdict(list)
     for line in data.splitlines():
-        fields = line.split(None, 3)
-        if len(fields) != 4:
+        fields = line.split(None, 4)
+        if len(fields) != 5:
             continue
-        pid, ppid, rss, name = fields
-        nodes[int(pid)] = (name, int(rss))
+        pid, ppid, rss, cpu, name = fields
+        try:
+            usage = float(cpu.replace(",", "."))
+        except ValueError:
+            usage = 0
+        nodes[int(pid)] = (name, int(rss), usage)
         children[int(ppid)].append(int(pid))
     if parent not in nodes:
         return None
@@ -36,15 +42,25 @@ def snapshot(parent):
         seen.add(pid)
         pending.extend(children[pid])
     names = [nodes[n][0] for n in seen]
-    return dict(
+    result = dict(
         processes=len(seen),
         swift_frontends=names.count("swift-frontend"),
         compiler_drivers=sum(
-            names.count(k) for k in ["swift", "swift-driver", "swiftc", "swift-test", "swift-build"]
+            names.count(k)
+            for k in ["swift", "swift-driver", "swiftc", "swift-test", "swift-build"]
         ),
         test_helpers=names.count("swiftpm-testing-helper"),
         total_rss_mib=round(sum(nodes[n][1] for n in seen) / 1024, 1),
     )
+    if background:
+        # Coarse context only. Keep aggregate numbers, never names, paths,
+        # process arguments or identities of other applications.
+        outside = [v for pid, v in nodes.items() if pid not in seen and pid != parent]
+        result["outside_cores_est"] = round(sum(v[2] for v in outside) / 100, 2)
+        result["other_compilers"] = sum(
+            v[0] in ("swift-frontend", "clang", "rustc") for v in outside
+        )
+    return result
 
 
 def sample(parent, folder, every=3):

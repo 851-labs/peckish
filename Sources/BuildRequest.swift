@@ -283,6 +283,13 @@ struct Toolchain {
   }
 }
 
+func hasPassedTests(_ data: Data) -> Bool {
+  guard data.range(of: Data("Test run with ".utf8)) != nil else { return false }
+  return String(decoding: data, as: UTF8.self).range(
+    of: #"Test run with [1-9][0-9]* tests? (in [0-9]+ suites? )?passed "#,
+    options: .regularExpression) != nil
+}
+
 // The subprocess inherits the caller's environment and stdio. Always let
 // the build system validate its incremental state, even on exact snapshot hits.
 func runBuild(
@@ -322,12 +329,7 @@ func runBuild(
     try? destination.write(contentsOf: chunk)
     if requireTestRun && !sawTestRun {
       let window = tail + chunk
-      if window.range(of: Data("Test run with ".utf8)) != nil {
-        sawTestRun =
-          String(decoding: window, as: UTF8.self).range(
-            of: #"Test run with [1-9][0-9]* tests? (in [0-9]+ suites? )?passed "#,
-            options: .regularExpression) != nil
-      }
+      sawTestRun = hasPassedTests(window)
       tail = Data(window.suffix(128))
     } else if !requireTestRun && !noTests {
       let window = tail + chunk

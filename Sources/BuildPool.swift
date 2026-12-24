@@ -547,6 +547,8 @@ struct BuildPool {
         return try locked(root.item(agent + ".lock")) {
           let task = CodevisorBuild(
             repo: repo, request: request, pool: root, current: submission, agent: agent)
+          try task.validateRepository()
+          if let direct = try task.nativeIfIdle() { return direct }
           guard let job = try task.prepare() else { return try task.skipped() }
           return try codevisor(task, job: job)
         }

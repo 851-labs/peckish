@@ -84,9 +84,7 @@ struct CodevisorBuild {
     max(request.jobs, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
   }
 
-  // Honor the caller's planner before asking for a worker. A native success
-  // can only come from Codevisor itself. Never write a narrowed run to it.
-  func prepare() throws -> Prepared? {
+  func validateRepository() throws {
     guard present(repo.root.item("scripts/test-swift.mjs")),
       present(repo.root.item("scripts/check.mjs")),
       present(repo.root.item("packages/swift/main-serial-executor-suites.json"))
@@ -95,6 +93,54 @@ struct CodevisorBuild {
     where ProcessInfo.processInfo.environment[name] != nil {
       throw Failure("Use a normal checkout without overriding Git's repository paths.")
     }
+  }
+
+  // A full request with existing local products needs neither a package
+  // projection nor a worker. Let Codevisor own its normal planner, parallel
+  // lanes and receipts directly whenever no compiler cap is needed.
+  func nativeIfIdle() throws -> Int32? {
+    guard request.full, request.location == .auto, !request.verbose, !request.force,
+      !request.testOnly, getenv("PECKISH_JOBS") == nil,
+      try request.useLocal(in: repo.root.item(prefix), partial: false)
+    else { return nil }
+    let cpus = ProcessInfo.processInfo.activeProcessorCount
+    return try MachineScheduler().whenIdle(cpus, label: "Codevisor native") {
+      try validateSubmission()
+      let log = repo.root.item("tmp/build/check/swift_test.log")
+      func stamp() -> FileStamp? {
+        var st = stat()
+        guard lstat(log.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+        return FileStamp(st)
+      }
+      let previous = stamp()
+      note("[peckish] Location · local · native full check")
+      note("[peckish] Compiler · native local parallelism · machine idle at admission")
+      let code = try runBuild(
+        ["node", "scripts/check.mjs", "--base=" + request.base, "--lanes=swift-style,swift"],
+        in: repo.root, via: "/usr/bin/env")
+      guard code == 0 else { return code }
+      try validateSubmission()
+      if let current = stamp(), current != previous {
+        let stream = try Data(contentsOf: log, options: .mappedIfSafe)
+        guard hasPassedTests(stream), stamp() == current else {
+          note("[peckish] Missing or unstable native Swift test result.")
+          return 4
+        }
+      } else {
+        // A stale test log is never evidence of a new run.
+        guard try nativeArguments() == nil else {
+          note("[peckish] No new Swift run and no recognized native skip.")
+          return 4
+        }
+        note("[peckish] Codevisor's planner skipped swift:test. No build worker requested.")
+      }
+      return 0
+    }
+  }
+
+  // Honor the caller's planner before asking for a worker. A native success
+  // can only come from Codevisor itself. Never write a narrowed run to it.
+  func prepare() throws -> Prepared? {
     let scheduler = try MachineScheduler()
     return try scheduler.withBudget(max(1, scheduler.capacity / 4), label: "Codevisor plan") {
       let started = timeMS()
