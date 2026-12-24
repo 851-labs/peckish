@@ -1,0 +1,7 @@
+label,mode,round,wall_s,codevisor_total_s,outside_reported_total_s,log_sha256
+solo0-native-c-2-try1,native,c,34.16,34.1,0.06,0a8b6c19d53e313d497ce6bb199d854ac2db416c7a1622f3ec2aa47c3e4154ed
+solo1-local-d-2-try1,local,d,40.04,39.7,0.34,4d13ef3774ac297d2c657791018749b9f2e166071ce54178deaf8e8ab4642b6a
+solo2-local-b-2-try1,local,b,37.3,36.9,0.4,be94d382f012a7fe13b7115f83322a46eaf2f19f7ee3bbf8ddce6a5f8f04c62f
+solo3-local-c-2-try1,local,c,31.71,31.3,0.41,f7a262dcfdd492c5c42733f3526f8bd6cb24b650ad6bf440c1f1a8ad70757645
+solo4-native-d-2-try2,native,d,14.83,14.8,0.03,955a0a6f24dcbd6dda0df7e60bde5293dd31d616a4e124e30c28681a53c08170
+solo5-native-b-2-try1,native,b,43.85,43.8,0.05,087f910b47d186d850edcad4baa9164b72b7e7f1ef1eb59cf4157b0e34d1a8af

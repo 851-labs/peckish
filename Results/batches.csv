@@ -1,0 +1,4 @@
+mode,requests,completed,batch_wall_s,median_completion_s,p95_completion_s,first_completion_s,median_worker_start_s,median_on_worker_s,total_cpu_s,mean_busy_cores,swiftpm_build_sum_s,test_bundles,passed,skipped,cold,incremental,peak_frontends_sampled,peak_helpers_sampled,first_sample_s,samples,stall_retries,wall_saved_s,wall_saved_pct,cpu_saved_s,cpu_saved_pct,speedup
+native,20,20,2709.86,1523.681,2564.854,287.958,1287.754,263.302,23184.31,8.556,3914.08,440,106720,260,20,0,28,14,195.64,777,0,0.0,0.0,0.0,0.0,1.0
+full,20,20,1449.967,893.538,1416.58,336.869,778.984,127.829,9171.31,6.325,2128.3,440,106720,260,2,18,14,14,0.27,475,0,1259.893,46.49,14013.0,60.44,1.869
+affected,20,20,1031.184,656.793,961.179,152.323,573.766,87.917,7315.92,7.095,1309.05,122,42609,16,2,18,14,7,0.44,335,0,1678.676,61.95,15868.39,68.44,2.628

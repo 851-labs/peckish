@@ -1,0 +1,5 @@
+scenario,mode,attempts,requests,cpu_s,elapsed_s,median_makespan_s,median_build_s,matched_runs,passed,skipped
+solo,native,3,3,315.74,127.403,45.359,30.03,3,16008,39
+solo,local,3,3,321.49,133.048,43.898,28.39,3,16008,39
+pair,native,6,6,559.0,131.457,43.448,20.810000000000002,6,32016,78
+pair,local,6,6,596.91,159.886,54.229,26.685000000000002,6,32016,78

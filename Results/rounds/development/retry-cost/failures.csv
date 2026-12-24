@@ -1,0 +1,3 @@
+label,mode,agent,round,exit_code,cpu_s,command_s,failed_bundles,reported_issues,bundle_timeout,log_sha256
+01-b-03-try1,native,3,b,1,87.35,33.48,CodevisorCoreMacTests,ComputerUseReadBudgetTests.swift:65:5,False,e4e4b2d23a939c4656c5028db6305a4eca6c8746b4a1155a43cc1baf82d3bf86
+01-c-04-try1,full,4,c,1,87.69,62.81,CodevisorUITests,PluginAppInlineScrollTests.swift:66:7|PluginAppInlineScrollTests.swift:84:7,False,0a5659e533e42e3619bce122c5dfe13dbefd0108fb0e2d81d60400bf79f1c183

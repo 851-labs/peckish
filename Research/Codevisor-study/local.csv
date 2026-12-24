@@ -1,0 +1,33 @@
+kind,round,mode,seconds,reported_cpu,swift_compiles,links,passed
+Plain swift test,0,cold,33.991,114.9,448,8,769
+Targeted build and runBundle,0,cold,15.784,43.57,192,1,248
+Codevisor runSwiftTests,0,cold,30.565,113.06,448,8,769
+swift test --filter,0,cold,31.321,109.94,448,8,248
+Codevisor runSwiftTests,1,edit,4.996,8.34,1,1,769
+swift test --filter,1,edit,4.506,5.8,1,1,248
+Targeted build and runBundle,1,edit,3.393,4.57,1,1,248
+Plain swift test,1,edit,6.247,7.36,1,1,769
+swift test --filter,2,edit,4.462,5.56,1,1,248
+Plain swift test,2,edit,5.786,7.2,1,1,769
+Codevisor runSwiftTests,2,edit,4.731,8.11,1,1,769
+Targeted build and runBundle,2,edit,3.347,4.55,1,1,248
+Targeted build and runBundle,3,edit,3.307,4.54,1,1,248
+Codevisor runSwiftTests,3,edit,4.757,8.15,1,1,769
+Plain swift test,3,edit,5.772,7.22,1,1,769
+swift test --filter,3,edit,4.471,5.57,1,1,248
+Targeted build and runBundle,0,prod-seed,5.426,6.79,2,1,248
+Plain swift test,0,prod-seed,8.056,9.59,2,1,769
+swift test --filter,0,prod-seed,6.425,7.89,2,1,248
+Codevisor runSwiftTests,0,prod-seed,7.995,11.32,2,1,769
+swift test --filter,1,prod-edit,5.745,6.33,1,1,248
+Codevisor runSwiftTests,1,prod-edit,6.298,9.27,1,1,769
+Plain swift test,1,prod-edit,6.954,7.9,1,1,769
+Targeted build and runBundle,1,prod-edit,4.162,5.03,1,1,248
+Codevisor runSwiftTests,2,prod-edit,5.599,8.91,1,1,769
+swift test --filter,2,prod-edit,4.994,6.01,1,1,248
+Targeted build and runBundle,2,prod-edit,3.79,4.91,1,1,248
+Plain swift test,2,prod-edit,6.246,7.49,1,1,769
+Plain swift test,3,prod-edit,6.255,7.47,1,1,769
+Targeted build and runBundle,3,prod-edit,3.91,5.0,1,1,248
+Codevisor runSwiftTests,3,prod-edit,5.849,9.01,1,1,769
+swift test --filter,3,prod-edit,5.244,6.17,1,1,248

@@ -1,0 +1,5 @@
+# Evidence includes byte-for-byte SHA-256 checks of CSV manifests.
+*.csv -text
+*.sh text eol=lf
+*.py text eol=lf
+*.swift text eol=lf

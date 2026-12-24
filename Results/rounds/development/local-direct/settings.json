@@ -1,0 +1,16 @@
+{
+  "revision": "aa674c0c1901a8006066dfe9f4a6510a1f476507",
+  "tool_sha256": "78fbe9d52993bbf95a560a0b4bf55f6b94de4532b27dedbf4b038a6724442fe2",
+  "versions": {
+    "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+    "chip": "Apple M4 Max",
+    "cpus": "14",
+    "ram": "38654705664",
+    "swift": "swift-driver version: 1.168.6 Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)\nTarget: arm64-apple-macosx27.2.0",
+    "xcode": "Xcode 27.3\nBuild version 27C47",
+    "node": "v24.21.0",
+    "bun": "1.4.2",
+    "turbo": "2.6.1"
+  },
+  "jobs": "auto"
+}

@@ -1,0 +1,39 @@
+{
+  "full": {
+    "mode": "full",
+    "tag": "full",
+    "revision": "aa674c0c1901a8006066dfe9f4a6510a1f476507",
+    "jobs": 7,
+    "workers": 2,
+    "budget": 14,
+    "command": [
+      "peckish",
+      "codevisor",
+      "--full"
+    ],
+    "executable_sha256": "2eceaf2feab94ef3ad1e973b6528eaaa235dd96d07573b10343738a9c8c606dc",
+    "requests": 20,
+    "node": "v24.21.0",
+    "bun": "1.4.2",
+    "swift": "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)\nTarget: arm64-apple-macosx27.2.0",
+    "xcode": "Xcode 27.3\nBuild version 27C47"
+  },
+  "affected": {
+    "mode": "affected",
+    "tag": "affected",
+    "revision": "aa674c0c1901a8006066dfe9f4a6510a1f476507",
+    "jobs": 7,
+    "workers": 2,
+    "budget": 14,
+    "command": [
+      "peckish",
+      "codevisor"
+    ],
+    "executable_sha256": "2eceaf2feab94ef3ad1e973b6528eaaa235dd96d07573b10343738a9c8c606dc",
+    "requests": 20,
+    "node": "v24.21.0",
+    "bun": "1.4.2",
+    "swift": "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)\nTarget: arm64-apple-macosx27.2.0",
+    "xcode": "Xcode 27.3\nBuild version 27C47"
+  }
+}

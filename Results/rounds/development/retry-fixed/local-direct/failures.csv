@@ -1,0 +1,2 @@
+label,mode,agent,round,exit_code,cpu_s,command_s,failed_bundles,reported_issues,bundle_timeout,log_sha256
+solo4-native-d-2-try1,native,2,d,1,105.01,35.35,StreamMarkdownTests,HeightLimitedScrollContainerTests.swift:89:7|HeightLimitedScrollContainerTests.swift:97:7,False,362481841e65356bc67d891ec0a9055784123591b2b2f0c0bfe5ea2723d31c10

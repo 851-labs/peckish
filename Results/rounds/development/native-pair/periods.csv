@@ -1,0 +1,3 @@
+mode,layout,window,round,agents,attempts,elapsed_s,cpu_s,user_s,sys_s,free_gib
+native,waves,1,a,2,2,430.79567,2320.73,2022.42,298.31,14.33
+native,waves,1,b,2,2,60.40181,185.71,155.43,30.28,13.61

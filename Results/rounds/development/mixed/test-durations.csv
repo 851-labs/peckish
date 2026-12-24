@@ -1,0 +1,9 @@
+label,mode,agent,round,command_s,swiftpm_build_s,serial_core_mac_s,longest_bundle,longest_invocation_anchor,longest_invocation_s,test_log_sha256
+1-c-01-try1,local,1,c,28.15,10.75,2.045,ScreenSharingV2Tests,ScreenSharingRaceTests,5.195,afc9f3a420f58607c16ec93fce3381e5334f3c2e03dc10451aa01fd6b596f2c1
+1-a-20-try1,affected,20,a,119.58,73.06,,SimulatorPaneTests,SimulatorKeyboardTests,0.007,e6d30e1a6ffc65c99cbb522c7b76674d182c845bfaef8d3de08cc176ca6d0740
+2-c-02-try1,local,2,c,98.57,31.51,49.111,CodevisorCoreMacTests,ControlLeaseTests,49.111,c58d67bdbd5186c51bd3a883d6a2a4cef488f271ef844a9d773dbd3c236a0f27
+2-a-17-try1,affected,17,a,55.34,35.92,,TranscriptSurfaceTests,"""Bot bubble row width""",2.145,5ea01529cbb9d5bcd80b2cdfb8acdd34ff138718a0251ae235638b2e9c2dddd6
+3-b-01-try1,local,1,b,50.49,11.21,25.533,CodevisorCoreMacTests,ControlLeaseTests,25.533,c00969a03dbadae8dff2c39a178c1ed736f46f98ef09c79bf7578089ca790b49
+3-b-20-try1,affected,20,b,15.72,6.9,,SimulatorPaneTests,SimulatorKeyboardTests,0.011,2e94c1d261942826332d5065ceed34d52456702a0171a31e70901448babc799a
+4-b-02-try1,local,2,b,169.99,22.27,133.756,CodevisorCoreMacTests,ControlLeaseTests,133.756,4df56d5888e685cfa8d538820cc81b123760f32db7d540cb5dc2d81106218024
+4-b-17-try1,affected,17,b,17.69,7.32,,TranscriptSurfaceTests,"""Bot bubble row width""",2.04,a45eac541d6c28597e971b091f75213b581d3e006c8754fcd4364bd65b3fcf2d

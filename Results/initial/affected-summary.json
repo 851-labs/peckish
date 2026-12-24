@@ -1,0 +1,14 @@
+{
+  "mode": "affected",
+  "requests": 20,
+  "failures": 0,
+  "wall_s": 1025.452,
+  "median_s": 580.138,
+  "p95_s": 980.33,
+  "cpu_s": 7260.03,
+  "builds_s": 1389.13,
+  "tests": 42625,
+  "bundles": 122,
+  "passed": 42609,
+  "skipped": 16
+}

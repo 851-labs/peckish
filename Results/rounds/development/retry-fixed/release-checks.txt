@@ -1,0 +1,41 @@
+bff26545fe9786c3b533c33112f30ced1c6bba6533529462579e7218bef29293  peckish
+progressive_smoke
+✓ Persisted a shared manifest graph, rejected corruption, invalidated edits and bypassed a dynamic manifest.
+✓ Two simultaneous builds compiled once. A modified export stayed private and corrupt cached bytes forced a real build.
+✓ Same-size edits with restored mtime, rollback, local auto-selection and fresh test failures.
+✓ A safe skip bypassed admission. --force ran real Swift tests while style waited for the runner.
+✓ Identical worktrees shared compilation state, executed tests twice and re-read only the changed source.
+✓ A returning worktree resumed its own products. Replaced build databases were discarded.
+✓ A failed live build left the other worktree’s successful checkpoint usable.
+✓ Test-only failures retried privately. Changed inputs, a damaged database, a different owner and a compile error all missed.
+✓ Local CPU reservations respected idle capacity, explicit limits and simultaneous demand.
+✓ Direct native checks kept skips, live test proof, failures and forced reruns.
+build_smoke
+✓ Real Swift tests ran independently. An unchanged test rerun needed no source compilation.
+✓ Both executables survived worker reuse. Swift caught an API break and a fixed build replaced only its own output.
+✓ An actual failed assertion and an empty filter returned nonzero. Cached test results were never substituted.
+✓ New untracked Swift inputs and subsequent deletions reached the compiler.
+✓ A passing result for superseded input was rejected. No original checkout received build products.
+✓ The default Git-local pool shared builds, evicted old state and rejected a symbolic input.
+Build smoke test passed.
+integration_smoke
+✓ Changed, staged, committed, untracked and deleted inputs. Selective builds, dependency closure, full fallback and independent failures.
+✓ Machine reservations across unrelated repositories and cache roots. Cancellation, stale-ticket recovery and simultaneous half-budget jobs.
+codevisor_smoke
+✓ The free worker accepted a new checkout. Repeated edits returned to its own warm worker.
+✓ Codevisor policy, style failures, hardware selection, cross-worktree updates, symlinks, empty results and cold recovery.
+xcode_smoke
+A test exit 0 in 8.53s cache [('0', '72')] test target replays 0
+B test exit 0 in 4.56s cache [('69', '72')] test target replays 2
+C test exit 0 in 4.49s cache [('72', '72')] test target replays 2
+B test exit 65 in 21.57s cache [] test target replays 0
+A test exit 4 in 2.68s cache [('5', '5')] test target replays 0
+A build exit 0 in 1.26s cache [] test target replays 0
+C build exit 0 in 2.88s cache [('72', '72')] test target replays 0
+Xcode smoke test passed.
+smoke
+✓ Checked nested Debug and platform branches. Flagged inactive edits.
+✓ Shared session kept 12 conflicting requests separate.
+✓ Found an unchanged broken caller, confirmed by SwiftPM. A two-file fix built successfully.
+✓ Declined new files, missing files and manifest changes. Discarded a stale result.
+Peckish smoke test passed.

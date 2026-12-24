@@ -1,0 +1,7 @@
+mode,module,elapsed_s,swiftpm_s,other_elapsed_s,cpu_s,test_bundles,style_order,format_s,lint_s,initial_including_style_s,setup_s,runner_and_validation_s,worker_receipt_s,cpu_permit_wait_ms,files_written
+native,StreamMarkdown,23.963,10.82,13.143,80.9,22,overlap,5.6,1.4,,,,,,
+native,CodevisorCore,39.683,25.49,14.193,96.72,22,overlap,5.6,1.4,,,,,,
+full,StreamMarkdown,36.801,10.15,26.651,87.58,22,before Swift,4.2,0.9,6.075,4.776,25.934,36.785,1,2
+full,CodevisorCore,48.056,23.55,24.506,100.66,22,before Swift,4.0,0.9,5.962,3.792,38.287,48.041,1,2
+affected,StreamMarkdown,27.76,6.69,21.07,46.33,4,before Swift,4.5,1.0,6.468,4.525,16.751,27.744,2,2
+affected,CodevisorCore,40.536,18.35,22.186,67.53,6,before Swift,4.3,1.1,6.441,4.036,30.044,40.521,0,2

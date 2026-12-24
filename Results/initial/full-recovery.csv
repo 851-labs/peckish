@@ -1,0 +1,2 @@
+batch,mode,requests,attempts,failed_first_attempts,verified,batch_wall_s,total_cpu_s,median_completion_s,p95_completion_s,first_completion_s,cpu_saved_pct,wall_saved_pct,speedup,verified_bundles,verified_passed,verified_skipped,cold,incremental,binary_sha256
+full,full,20,21,1,20,1683.106,11061.58,1142.586,1603.009,317.673,52.29,37.89,1.61,440,106720,260,3,18,2eceaf2feab94ef3ad1e973b6528eaaa235dd96d07573b10343738a9c8c606dc
