@@ -1,0 +1,33 @@
+name: Ledger
+options:
+  deploymentTarget:
+    macOS: "15.0"
+settings:
+  base:
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_IDENTITY: "-"
+targets:
+  Ledger:
+    type: framework
+    platform: macOS
+    sources: [Ledger]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: test.peckish.ledger
+  LedgerTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [LedgerTests]
+    dependencies:
+      - target: Ledger
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: test.peckish.ledger.tests
+schemes:
+  Ledger:
+    build:
+      targets:
+        Ledger: all
+    test:
+      targets: [LedgerTests]

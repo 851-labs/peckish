@@ -2,15 +2,31 @@ import Darwin
 import Foundation
 
 private let usage = """
-  Peckish · share Swift diagnostics across Git worktrees
-    peckish serve --target NAME [--jobs 4]  Seed one trusted SwiftPM target and stay in the foreground
-    peckish check [--json]                  Check changes relative to that reference checkout
-    peckish status [--json]                 Show the active target
-    peckish stop                            Stop this package's session
+  Peckish · Swift builds and tests shared across Git worktrees
+    peckish test [--filter EXPR] [-v]                 Build, link and run tests
+    peckish build [--product NAME | --target NAME]   Build and export products
+    peckish build --build-tests                      Build the test bundles
+    peckish products                                Show your exported product directory
+    peckish warm                                    Prebuild test bundles without running them
+    peckish pool                                    Show cache and workers
 
-  Run from the same package directory in each worktree. Keep the reference clean.
-  Only scoped diagnostics are returned. Run the repository's usual builds and tests.
-  Exit 0 = scoped report or control success, 1 = diagnostics, 2 = build needed or unavailable, 3 = stale
+  SwiftPM runs at the package root. Each worker starts from a saved build when
+  available. SwiftPM checks what needs rebuilding. Tests run on every request.
+
+  Native macOS Xcode examples
+    peckish test --project App.xcodeproj --scheme App [--only-testing AppTests]
+    peckish build --workspace App.xcworkspace --scheme App
+
+  Use -c debug or -c release. Use the same project and scheme for products.
+  Defaults are two workers, four requested jobs each and 16 SwiftPM states per worker.
+  Configure PECKISH_WORKERS, PECKISH_JOBS, PECKISH_KEEP and PECKISH_HOME.
+  PECKISH_COMPILER_CACHE=off disables compiler cache flags.
+
+  Optional diagnostics only
+    peckish serve --target NAME [--jobs 4]
+    peckish check [--json]
+    peckish status [--json]
+    peckish stop
   """
 
 private func serve(_ repo: Repo, _ endpoint: Endpoint, target: String, jobs: Int) throws {
@@ -138,6 +154,22 @@ private func finish(_ result: Answer) -> Never {
 
 _ = clockStart
 signal(SIGPIPE, SIG_IGN)
+let buildArguments = Array(CommandLine.arguments.dropFirst())
+if let action = buildArguments.first,
+  ["build", "test", "warm", "products", "pool"].contains(action)
+{
+  do {
+    let code = try BuildPool(BuildRequest(buildArguments)).run()
+    exit(code)
+  } catch let change as ChangedDuringBuild {
+    note("[peckish] \(change)")
+    exit(3)
+  } catch {
+    note("[peckish] \(error)")
+    exit(2)
+  }
+}
+
 do { if let answer = try run() { finish(answer) } } catch {
   finish(Answer("unavailable", String(describing: error)))
 }

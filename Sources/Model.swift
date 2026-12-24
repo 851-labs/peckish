@@ -116,10 +116,12 @@ struct Answer: Codable {
 struct Repo {
   let root: URL
   let key: String
-  init() throws {
+  init(requirePackage: Bool = true) throws {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
       .resolvingSymlinksInPath()
-    guard FileManager.default.fileExists(atPath: root.appendingPathComponent("Package.swift").path)
+    guard
+      !requirePackage
+        || FileManager.default.fileExists(atPath: root.appendingPathComponent("Package.swift").path)
     else {
       throw Failure("Run at a Swift package root with Package.swift, inside a Git worktree.")
     }

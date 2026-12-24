@@ -1,145 +1,227 @@
 #!/usr/bin/env python3
-"""Replay the two-file workload with a local checkout of the public Codevisor source."""
+"""Run real SwiftPM test builds in independent Git worktrees. macOS and the pinned Codevisor checkout are required."""
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
+import os
 from pathlib import Path
-import shutil
+import re
 import statistics
 import subprocess
 import tempfile
-from threading import Barrier
+import threading
 import time
+from diagnostic_bench import export
+from smoke import git, TOOL
 
-from smoke import TOOL, expect, git
+ROOT = Path("StreamMarkdown/Sources/StreamMarkdown")
+MAIN = ROOT / "Views/StreamingWordSegmenter.swift"
+TEST = Path("StreamMarkdown/Tests/StreamMarkdownTests/PeckishIsolationTests.swift")
+FILTER = "StreamingWordSegmentationTests|StreamingSegmenterTests|PeckishIsolationTests"
+TEMPLATE = r"""import Foundation
+import Testing
+@testable import StreamMarkdown
 
-SHA = "aa674c0c1901a8006066dfe9f4a6510a1f476507"
-TARGET = "StreamMarkdown"
-BUILD = ["xcrun", "swift", "build", "-j", "4", "--target", TARGET]
-# A small, independent manifest for the target and its immediate support code.
-MANIFEST = """// swift-tools-version: 6.2
-import PackageDescription
-let flags: [SwiftSetting] = [.swiftLanguageMode(.v6), .treatAllWarnings(as: .error)]
-let package = Package(
-  name: "CodevisorKit", defaultLocalization: "en", platforms: [.macOS("26.0"), .iOS("26.0")],
-  products: [.library(name: "StreamMarkdown", targets: ["StreamMarkdown"])],
-  targets: [
-    .target(name: "CodevisorTestSupport", path: "TestSupport", swiftSettings: flags),
-    .target(name: "CMD4C", path: "StreamMarkdown/Vendor/CMD4C", publicHeadersPath: "include",
-            cSettings: [.treatAllWarnings(as: .error)]),
-    .target(name: "MarkdownCore", dependencies: ["CMD4C"], path: "MarkdownCore/Sources/MarkdownCore", swiftSettings: flags),
-    .target(name: "DefaultBrowser", path: "DefaultBrowser/Sources/DefaultBrowser", swiftSettings: flags),
-    .target(name: "StreamMarkdown", dependencies: ["MarkdownCore", "DefaultBrowser"],
-            path: "StreamMarkdown/Sources/StreamMarkdown", swiftSettings: flags),
-    .testTarget(name: "StreamMarkdownTests", dependencies: ["CodevisorTestSupport", "StreamMarkdown"],
-                path: "StreamMarkdown/Tests/StreamMarkdownTests", swiftSettings: flags)
-  ])
+struct PeckishIsolationTests {
+  @Test func worktreeMatchesExecutable() throws {
+    let expected = try #require(ProcessInfo.processInfo.environment["PECKISH_EXPECTED"])
+    print("WITNESS test started for \(expected)")
+BODY
+  }
+}
 """
-VIEWS = Path("StreamMarkdown/Sources/StreamMarkdown/Views")
-FILES = [VIEWS/"StreamingWordSegmenter.swift", VIEWS/"StreamingTextAnimationVisibility.swift"]
 
-def export(cv, base):
-    base.mkdir()
-    inputs = ["packages/swift/"+s for s in ("DefaultBrowser","MarkdownCore","TestSupport","StreamMarkdown")]
-    if git(cv,"rev-parse","--verify",SHA+"^{commit}").strip() != SHA:
-        raise SystemExit("The pinned revision is missing.")
-    # Read only the selected paths from a fixed public revision.
-    data = subprocess.check_output(["git","archive","--format=tar",SHA,"--",*inputs],cwd=cv)
-    subprocess.run(["/usr/bin/tar","-xf","-","--strip-components","2"],input=data,cwd=base,check=True)
-    (base/"Package.swift").write_text(MANIFEST)
-    (base/".gitignore").write_text(".build/\n.swiftpm/\n")
-    git(base,"init","-q")
-    git(base,"add",".")
-    git(base,"commit","-qm","benchmark")
-    assert len(list((base/"StreamMarkdown/Sources/StreamMarkdown").rglob("*.swift"))) == 117
 
-def build(where):
-    r = subprocess.run(BUILD,cwd=where,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=300)
-    if r.returncode: raise RuntimeError(r.stdout[-1400:])
-
-def edit(base, i, trial):
-    path = FILES[i%2]
-    text = (base/path).read_text()
-    n = 1 + i + 23*trial
-    if i%2:
-        changed = text.replace("generation &+= 1", f"generation &+= {n+2}")
+def prepare(base, count, mode):
+    if mode == "spread":
+        paths = [p.relative_to(base) for p in sorted((base / ROOT).rglob("*.swift"))[:count]]
+        assert len(paths) == count
+        for i, file in enumerate(paths):
+            path = base / file
+            path.write_text(
+                path.read_text() + f'\nfunc peckishSample{i}() -> String {{ "seed" }}\n'
+            )
+        calls = ", ".join(f"peckishSample{i}()" for i in range(count))
+        body = (
+            "    let all = [" + calls + "]\n"
+            "    let index = try #require(Int(expected.suffix(2)))\n"
+            "    for i in all.indices {\n"
+            '      #expect(all[i] == (i == index ? expected : "seed"))\n'
+            "    }"
+        )
     else:
-        changed = text.replace("text.utf8.allSatisfy { $0 <= 0x7f }", f"text.utf8.allSatisfy {{ $0 <= {126-n} }}")
-    assert changed != text
-    return path, changed
+        paths = [MAIN] * count
+        old = "    text.utf8.allSatisfy { $0 <= 0x7f }"
+        text = (base / MAIN).read_text()
+        assert text.count(old) == 1
+        (base / MAIN).write_text(
+            text.replace(
+                old,
+                '    if text == "warm-seed" { return false }\n    return text.utf8.allSatisfy { $0 <= 0x7f }',
+            )
+        )
+        token = '"warm-seed"' if mode == "identical" else "expected"
+        body = (
+            f"    #expect(!StreamingWordSegmenter.isASCII({token}))\n"
+            '    #expect(StreamingWordSegmenter.isASCII(expected + "-unchanged"))'
+        )
+    (base / TEST).write_text(TEMPLATE.replace("BODY", body))
+    git(base, "add", ".")
+    git(base, "commit", "-qm", "Add behavior witness to reduced Codevisor target")
+    return paths
 
-def burst(kind, base, workers, trial):
-    n = len(workers)
-    barrier = Barrier(n)
-    is_check = kind=="diagnostics"
-    snapshots = [edit(base,i,trial) for i in range(20)]
-    if is_check:
-        for agent,(path,text) in zip(workers, snapshots):
-            (agent/path).write_text(text)
+
+def edit(w, base, path, i, tag, mode):
+    old = (base / path).read_text()
+    if mode == "spread":
+        decl = f'func peckishSample{i}() -> String {{ "seed" }}'
+        text = old.replace(decl, decl.replace('"seed"', f'"{tag}"'))
+    elif mode == "identical":
+        text = old
     else:
-        for worker in workers:
-            for p in FILES:
-                if (worker/p).read_bytes() != (base/p).read_bytes():
-                    shutil.copyfile(base/p,worker/p)
-        with ThreadPoolExecutor(n) as pool:
-            list(pool.map(build,workers))
-    def one(worker):
-        barrier.wait(timeout=20)
-        done = []
-        for i in range(worker,20,n):
-            if is_check:
-                expect(workers[worker],"no_issues_in_scope",0)
-            else:
-                # The even number of slots keeps one source path warm per slot.
-                path,text = snapshots[i]
-                (workers[worker]/path).write_text(text)
-                build(workers[worker])
-            done.append(time.monotonic()-start)
-        return done
-    start = time.monotonic()
-    with ThreadPoolExecutor(n) as pool:
-        replies = sorted(t for r in pool.map(one, range(n)) for t in r)
-    print(json.dumps(dict(stage=kind,trial=trial+1,workers=n,replies=len(replies),
-                          median_s=round(statistics.median(replies),3),p95_s=round(replies[18],3),
-                          wall_s=round(time.monotonic()-start,3))),flush=True)
+        text = old.replace('"warm-seed"', f'"{tag}"')
+    assert text != old or mode == "identical"
+    if (w / path).read_text() != text:
+        (w / path).write_text(text)
 
-def main(args, tmp):
-    base = tmp/"reference"
-    export(args.codevisor.resolve(),base)
-    agents = [tmp/f"a{i:02}" for i in range(20)]
-    slots = [tmp/f"slot{i}" for i in range(args.slots)]
-    for w in agents+slots: git(base,"worktree","add","-q","--detach",str(w),"HEAD")
-    log = tmp/"server.log"
-    with log.open("wb") as f:
-        server = subprocess.Popen([TOOL,"serve","--target",TARGET],cwd=base,stdout=f,stderr=f)
-    try:
-        deadline=time.monotonic()+300
-        while "Peckish ready" not in log.read_text():
-            if server.poll() is not None or time.monotonic()>deadline:
-                raise RuntimeError(log.read_text()[-1500:])
-            time.sleep(.1)
-        for i in [0,1]:
-            path,text=edit(base,i,4)
-            (agents[i]/path).write_text(text)
-            expect(agents[i],"no_issues_in_scope",0)
-        for trial in range(args.trials):
-            if trial % 2: burst("diagnostics",base,agents,trial)
-            burst("incremental",base,slots,trial)
-            if trial % 2 == 0: burst("diagnostics",base,agents,trial)
-        expect(base,"stopped",0,"stop")
-        assert server.wait(timeout=15)==0
-    finally:
-        if server.poll() is None:
-            server.terminate()
-            try: server.wait(timeout=5)
-            except subprocess.TimeoutExpired: server.kill(); server.wait()
 
-if __name__=="__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("codevisor",type=Path,help="Local Git checkout containing the pinned Codevisor revision")
-    parser.add_argument("--slots",choices=[2,4],type=int,default=2)
-    parser.add_argument("--trials",choices=[1,2,3],type=int,default=1)
-    args=parser.parse_args()
-    if not TOOL.exists(): raise SystemExit("Run ./build.sh first.")
-    with tempfile.TemporaryDirectory(prefix="peckish-bench-") as td:
-        main(args,Path(td).resolve())
+def execute(w, cmd, env, log, token=None, expected=15):
+    start = time.perf_counter()
+    with log.open("wb") as out:
+        p = subprocess.run(
+            ["/usr/bin/time", "-lp", *cmd], cwd=w, env=env, stdout=out, stderr=out, timeout=1800
+        )
+    end = time.perf_counter()
+    data = log.read_text(errors="replace")
+    if p.returncode or (
+        token
+        and (
+            f"WITNESS test started for {token}" not in data
+            or not re.search(rf"Test run with {expected} tests (?:in \d+ suites )?passed", data)
+        )
+    ):
+        raise RuntimeError(f"{w.name}, exit {p.returncode}\n" + data[-2400:])
+    counters = dict(re.findall(r"^(user|sys) +([0-9.]+)$", data, re.M))
+    files = re.findall(r"^Compile .+\.swift$", data, re.M)
+    return dict(
+        agent=w.name,
+        seconds=round(end - start, 4),
+        cpu=round(float(counters["user"]) + float(counters["sys"]), 3),
+        swift_files=len(files),
+        test_links=data.count("Link StreamMarkdownTests (arm64)"),
+        modules=len(re.findall(r"^Emitting module for ", data, re.M)),
+        ended=end,
+    )
+
+
+def benchmark(args, tmp):
+    base = tmp / "reference"
+    export(args.codevisor.resolve(), base)
+    paths = prepare(base, args.count, args.case)
+    agents = [tmp / f"agent{i:02d}" for i in range(args.count)]
+    for w in agents:
+        git(base, "worktree", "add", "-q", "--detach", str(w), "HEAD")
+    env = dict(
+        os.environ,
+        PECKISH_WORKERS=str(args.workers),
+        PECKISH_JOBS="4",
+        PECKISH_KEEP="24",
+        PECKISH_HOME=str(tmp / "cache"),
+        LC_ALL="C",
+    )
+    phases = ["first", "edit", "rerun"][: args.phases]
+    if args.converge:
+        if args.case != "same-file":
+            raise ValueError("Use --converge with --case same-file")
+        phases.append("converge")
+    test_count = 248 if args.suite == "all" else 15
+    for kind in ["swift", "peckish"] if args.engine == "both" else [args.engine]:
+        if args.prewarm and kind == "peckish":
+            receipt = execute(base, [TOOL, "warm", "-v"], env, tmp / "warm.log")
+            receipt.pop("ended")
+            print(json.dumps(dict(phase="warm-up", **receipt)), flush=True)
+        for step, stage in enumerate(phases):
+            tokens = [f"wave{min(step, 1):02d}-job{i:02d}" for i in range(len(agents))]
+            if stage == "converge":
+                tokens = ["shared-revision"] * len(agents)
+            for i, w in enumerate(agents):
+                edit(w, base, paths[i], i, tokens[i], args.case)
+            cmd = (
+                ["/usr/bin/xcrun", "swift", "test", "-j", "4", "--disable-index-store"]
+                if kind == "swift"
+                else [TOOL, "test"]
+            ) + ["-v"]
+            if args.suite == "filtered":
+                cmd += ["--filter", FILTER]
+            # Submit all Peckish requests together. SwiftPM control uses the same
+            # number of simultaneous active jobs; timed from batch submission.
+            n = args.workers if kind == "swift" else len(agents)
+            barrier = threading.Barrier(n) if kind != "swift" else None
+
+            def job(i):
+                if barrier:
+                    barrier.wait(timeout=30)
+                return execute(
+                    agents[i],
+                    cmd,
+                    dict(env, PECKISH_EXPECTED=tokens[i]),
+                    tmp / f"{kind}-{step}-{i}.log",
+                    tokens[i],
+                    test_count,
+                )
+
+            start = time.perf_counter()
+            with ThreadPoolExecutor(n) as pool:
+                rows = list(pool.map(job, range(len(agents))))
+            elapsed = time.perf_counter() - start
+            times = sorted(r["ended"] - start for r in rows)
+            result = dict(
+                engine=kind,
+                case=args.case,
+                phase=stage,
+                requests=len(rows),
+                tests=test_count * len(rows),
+                seconds=round(elapsed, 3),
+                median=round(statistics.median(times), 3),
+                p95=round(times[math.ceil(0.95 * len(times)) - 1], 3),
+                **{
+                    k: round(sum(r[k] for r in rows), 3)
+                    for k in ("cpu", "swift_files", "modules", "test_links")
+                },
+            )
+            if args.details:
+                for row in rows:
+                    row["finished"] = round(row.pop("ended") - start, 4)
+                result["jobs"] = rows
+            print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "codevisor", type=Path, help="Local repository with the pinned public revision"
+    )
+    parser.add_argument("--engine", choices=["swift", "peckish", "both"], default="both")
+    parser.add_argument("--case", choices=["same-file", "spread", "identical"], default="same-file")
+    parser.add_argument("--count", type=int, choices=range(1, 26), default=20)
+    parser.add_argument("--workers", type=int, choices=[1, 2, 3, 4], default=2)
+    parser.add_argument("--phases", type=int, choices=[1, 2, 3], default=3)
+    parser.add_argument("--suite", choices=["filtered", "all"], default="all")
+    parser.add_argument(
+        "--details",
+        action="store_true",
+        help="Include timings and compiler counts for each worktree",
+    )
+    parser.add_argument(
+        "--converge",
+        action="store_true",
+        help="End with a new revision identical across all worktrees",
+    )
+    parser.add_argument("--prewarm", action="store_true")
+    args = parser.parse_args()
+    if not TOOL.exists():
+        raise SystemExit("Run ./build.sh first.")
+    with tempfile.TemporaryDirectory(prefix="peckish-build-") as tmp:
+        benchmark(args, Path(tmp).resolve())
