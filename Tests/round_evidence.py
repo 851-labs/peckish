@@ -68,6 +68,8 @@ def validate_raw(path, item, row, plan, durations=None):
     assert digest(caller) == row["log_sha256"]
     assert digest(stream) == row["test_log_sha256"]
     report = caller.read_text(errors="replace")
+    if durations is not None:
+        row["evictions"] = report.count("[peckish] Evicted Swift state ·")
     raw = stream.read_text(errors="replace")
     for unit in ("user", "sys", "real"):
         m = re.search("^" + unit + r"\s+(\d+(?:\.\d+)?)\s*$", report, re.MULTILINE)

@@ -229,6 +229,18 @@ def check(directory):
             ]
             elapsed = number(sections, "elapsed_s") if sections else ""
             completions = sorted(float(r["queue_and_run_s"]) for r in wins)
+            # Time from submission to the first command (native), or to
+            # the first reserved execution graph (Peckish). That includes
+            # Peckish's own planner, which can overlap other commands.
+            admissions = sorted(
+                float(r["start_s"])
+                - float(r["submit_s"])
+                + (float(r["admission_ms"]) / 1000 if mode != "native" else 0)
+                for r in rows
+                if r["attempt"] == "1"
+            )
+            assert len(admissions) == len(wins)
+            assert min(admissions) >= -0.00002
             reasons = Counter(r["reason"] for r in wins)
             features = {
                 "cold": sum(r["origin"] == "cold" for r in wins),
@@ -237,6 +249,7 @@ def check(directory):
                 "exact": reasons["exact snapshot"],
                 "rolling": reasons["rolling state"],
                 "recovered": reasons["recovered worktree"],
+                "private_retry": reasons["private retry"],
             }
             findings.append(
                 dict(
@@ -254,6 +267,10 @@ def check(directory):
                     p95_response_s=round(
                         completions[math.ceil(0.95 * len(completions)) - 1], 3
                     ),
+                    median_pre_execution_s=round(statistics.median(admissions), 3),
+                    p95_pre_execution_s=round(
+                        admissions[math.ceil(0.95 * len(admissions)) - 1], 3
+                    ),
                     median_build_s=median(wins, "swiftpm_build_s"),
                     median_plan_ms=median(wins, "plan_ms"),
                     median_setup_ms=median(wins, "setup_ms"),
@@ -263,6 +280,7 @@ def check(directory):
                     median_installs=median(wins, "files_installed"),
                     graph_hits=int(number(rows, "graph_hits")),
                     graph_evaluations=int(number(rows, "graph_evaluations")),
+                    evictions=int(number(rows, "evictions")),
                     bundles=int(number(wins, "bundles")),
                     passed=int(number(wins, "passed")),
                     skipped=int(number(wins, "skipped")),

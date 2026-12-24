@@ -339,6 +339,35 @@ def compare_table(out, rows, save):
     assert read(out) == [{k: str(v) for k, v in row.items()} for row in rows]
 
 
+def check_retry(path, reference, tool):
+    info = json.loads((path / "summary.json").read_text())
+    assert info["tool_sha256"] == tool
+    rows = read(path / "attempts.csv")
+    assert len(rows) in (2, 3)
+    assert len({r["worker"] for r in rows}) == 1
+    assert len({r["source_sha256"] for r in rows}) == 1
+    assert {r["test_sha256"] for r in rows} == {sha(path / "test.swift.txt")}
+    assert all(r["status"] == "1" and r["problems"] for r in rows[:-1])
+    assert all(
+        r["tool_sha256"] == tool and r["native_build_ok"] == "True" for r in rows
+    )
+    assert all(r["reason"] == "private retry" for r in rows[1:])
+    assert len(read(path / "failures.csv")) == len(rows) - 1
+    assert not rows[-1]["problems"] and rows[-1]["status"] == "0"
+    ref = reference["full", info["phase"], info["agent"]]
+    assert rows[-1]["test_event_sha256"] == ref["event_sha256"]
+    objects = read(path / "objects.csv")
+    assert len(objects) == info["listed_objects"]
+    assert (
+        sum(r["same_identity_size_mtime"] == "True" for r in objects)
+        == info["same_identity_size_mtime"]
+    )
+    features = [r for r in objects if r["failed_run_digest"]]
+    assert len(features) == info["feature_hash_matches"] == 2
+    assert all(r["failed_run_digest"] == r["retry_digest"] for r in features)
+    print("Verified private retry, matching input hashes and both feature objects.")
+
+
 def study(root, save=False, executable=None):
     waves, reference, tool = check_main(root, "waves")
     stream, second, second_tool = check_main(root, "stream")
@@ -356,6 +385,7 @@ def study(root, save=False, executable=None):
     check_skips(root / "unchanged", reference, tool)
     check_mixed(root / "mixed", reference, tool)
     check_duplicate(root / "duplicate", reference, tool)
+    check_retry(root / "retry", reference, tool)
     for path in sorted(root.glob("duplicate-*")):
         check_duplicate(path, reference, tool)
     compare_table(root / "comparison.csv", waves + stream, save)

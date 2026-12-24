@@ -294,7 +294,7 @@ func hasPassedTests(_ data: Data) -> Bool {
 // the build system validate its incremental state, even on exact snapshot hits.
 func runBuild(
   _ args: [String], in project: URL, via program: String = "/usr/bin/xcrun",
-  requireTestRun: Bool = false, style: Bool = false
+  requireTestRun: Bool = false, style: Bool = false, testFailure: (() -> Void)? = nil
 ) throws -> Int32 {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: program)
@@ -322,15 +322,28 @@ func runBuild(
   var tail = Data()
   var noTests = false
   var sawTestRun = false
+  var compiled = false
+  var assertion = false
+  let completion = Data("Build complete!".utf8)
+  let failure = Data(" failed after ".utf8)
   while true {
     let chunk = stderrPipe.fileHandleForReading.availableData
     if chunk.isEmpty { break }
     let destination = requireTestRun ? FileHandle.standardOutput : FileHandle.standardError
     try? destination.write(contentsOf: chunk)
-    if requireTestRun && !sawTestRun {
+    if requireTestRun && (!sawTestRun || (testFailure != nil && !assertion)) {
       let window = tail + chunk
-      sawTestRun = hasPassedTests(window)
-      tail = Data(window.suffix(128))
+      if !sawTestRun { sawTestRun = hasPassedTests(window) }
+      if testFailure != nil {
+        if !compiled { compiled = window.range(of: completion) != nil }
+        if compiled, !assertion, window.range(of: failure) != nil {
+          assertion =
+            String(decoding: window, as: UTF8.self).range(
+              of: #"Test run with [1-9][0-9]* tests? (in [0-9]+ suites? )?failed after "#,
+              options: .regularExpression) != nil
+        }
+      }
+      tail = Data(window.suffix(192))
     } else if !requireTestRun && !noTests {
       let window = tail + chunk
       noTests = window.range(of: empty) != nil
@@ -339,6 +352,9 @@ func runBuild(
   }
   done.wait()
   if askedToStop != 0 { return 128 + askedToStop }
+  if assertion, process.terminationReason == .exit, process.terminationStatus == 1 {
+    testFailure?()
+  }
   if process.terminationStatus == 0 && requireTestRun && !sawTestRun {
     note("[peckish] Codevisor reported no completed Swift tests.")
     return 4

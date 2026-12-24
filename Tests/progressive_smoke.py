@@ -247,6 +247,68 @@ def codevisor(work):
         flush=True,
     )
 
+    # A normal assertion after a successful compile may keep one private
+    # retry. It cannot publish an action, skip the next test or change owners.
+    def fail_test():
+        text = run(a, "--full", PK_EXPECTED="deliberate", code=1, **single)
+        assert (
+            "keeping compiled products private" in text and "Task · publish" not in text
+        ), text
+        assert "RAN-CLIENT red-F" in text
+        (retry,) = (work / "cache").glob(
+            "v1/*/worker-1/codevisor/private-retry/owner.json"
+        )
+        assert not (retry.parent.parent / "active.json").exists()
+        assert not (retry.parent.parent / "context").exists()
+        assert not (
+            retry.parent.parent / "workspace/packages/swift/.build/out/Products"
+        ).exists()
+        return text, retry
+
+    _, retry = fail_test()
+    assert "private retry" in fail_test()[0]
+    passed = run(a, "--full", PK_EXPECTED="red-F", **single)
+    assert (
+        "incremental" in passed
+        and "private retry" in passed
+        and "RAN-CLIENT red-F" in passed
+    )
+    assert "Task · publish" in passed and not retry.exists()
+    assert "exact snapshot" in run(a, "--full", PK_EXPECTED="red-F", **single)
+    fail_test()
+    mark = retry.read_bytes()
+    (b / package / CLIENT).write_text(FILES[CLIENT].replace("-A", "-F"))
+    foreign = run(b, "--full", PK_EXPECTED="red-F", **single)
+    assert (
+        "private retry" not in foreign
+        and "RAN-CLIENT red-F" in foreign
+        and retry.read_bytes() == mark
+    )
+    (b / package / CLIENT).write_text(FILES[CLIENT].replace("-A", "-K"))
+    assert "RAN-CLIENT red-K" in run(b, "--full", PK_EXPECTED="red-K", **single)
+    resumed = run(a, "--full", PK_EXPECTED="red-F", **single)
+    assert (
+        "private retry" in resumed
+        and "RAN-CLIENT red-F" in resumed
+        and not retry.exists()
+    )
+    fail_test()
+    db = retry.parent / "out/Intermediates.noindex/XCBuildData/build.db"
+    db.write_bytes(b"damaged")
+    repaired = run(a, "--full", PK_EXPECTED="red-F", **single)
+    assert "private retry" not in repaired and "RAN-CLIENT red-F" in repaired
+    fail_test()
+    (a / package / CLIENT).write_text(FILES[CLIENT].replace("-A", "-H"))
+    changed = run(a, "--full", PK_EXPECTED="red-H", **single)
+    assert "private retry" not in changed and "RAN-CLIENT red-H" in changed
+    (a / package / CLIENT).write_text("let broken =\n")
+    error = run(a, "--full", code=1, **single)
+    assert "keeping compiled products" not in error and not retry.exists()
+    print(
+        "✓ Test-only failures retried privately. Changed inputs, a damaged database, a different owner and a compile error all missed.",
+        flush=True,
+    )
+
 
 def adaptive(work):
     package = Path("packages/swift")

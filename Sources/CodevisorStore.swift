@@ -19,6 +19,9 @@ struct CodevisorStore {
   var busy: URL { dir.item("busy") }
   private var receipt: URL { dir.item("context") }
   private var current: URL { dir.item("active.json") }
+  private var privateSlot: URL { dir.item("private-retry") }
+  private var retry: URL { privateSlot.item("owner.json") }
+  private var dependencies: URL { dir.item("compiled-context") }
   private var stored: URL { dir.item("snapshots") }
   private let parts = [
     "out/Intermediates.noindex", "out/Products", "manifest.pif", ".peckish-outputs",
@@ -102,6 +105,9 @@ struct CodevisorStore {
   }
   private func trim() throws {
     var list = try all()
+    if present(privateSlot), list.count + 1 >= keep || freeBytes() < reserve {
+      try fm.removeItem(at: privateSlot)
+    }
     while let last = list.last,
       list.count >= keep || freeBytes() < reserve
     {
@@ -111,9 +117,17 @@ struct CodevisorStore {
     }
   }
 
-  // Never seed from the failed live tree. A previously verified checkpoint
+  // No worktree can inherit a failed live tree. A previously verified checkpoint
   // for another client remains valid independently of that failure.
   private func recover(_ reason: String) throws -> (String, String) {
+    if let record = try pendingRetry() {
+      if (try? signature(privateSlot)) == record.integrity {
+        try moveParts(from: privateSlot, to: build)
+        try fm.removeItem(at: privateSlot)
+        return ("incremental", "private retry")
+      }
+      try fm.removeItem(at: privateSlot)
+    }
     if present(stored) {
       let candidates = try all()
       if candidates.isEmpty { try fm.removeItem(at: stored) }
@@ -171,6 +185,41 @@ struct CodevisorStore {
     }
   }
 
+  // SwiftPM already finished compiling when a test assertion failed. Park
+  // the products outside the live workspace and successful snapshots. This
+  // single slot can survive a handoff to a queued client. Only the same
+  // checkout with identical inputs can use it, and it still runs SwiftPM
+  // and the native tests. An interruption cannot create a success receipt.
+  func retainPrivateRetry() throws {
+    guard !present(receipt), !present(current), !present(busy) else { return }
+    let info = Record(
+      key: key, worktree: agent, context: context, finished: Date().timeIntervalSince1970,
+      integrity: try signature(build))
+    if present(privateSlot) { try fm.removeItem(at: privateSlot) }
+    try moveParts(from: build, to: privateSlot)
+    try json(info).write(to: retry, options: .atomic)
+    // Dependencies were prepared successfully. Preserve checkout mtimes
+    // for previously successful states even when the requester changes.
+    try Data(context.utf8).write(to: dependencies, options: .atomic)
+    note("[peckish] Tests failed · keeping compiled products private for an identical retry")
+  }
+
+  var hasPrivateRetry: Bool {
+    guard let record = read(retry) else { return false }
+    return record.key == key && record.worktree == agent
+  }
+
+  private func pendingRetry() throws -> Record? {
+    guard present(privateSlot) else { return nil }
+    guard let record = read(retry),
+      record.worktree == agent ? record.key == key : keep > 1 && freeBytes() >= reserve
+    else {
+      try fm.removeItem(at: privateSlot)
+      return nil
+    }
+    return record.worktree == agent ? record : nil
+  }
+
   /// Returned mode measures which state the build will validate. A matching
   /// worktree moves back without copying. A previously unseen client causes
   /// one APFS fork on demand, never on every completed job.
@@ -182,12 +231,14 @@ struct CodevisorStore {
         "This worker was interrupted. Check that its tools have exited before removing \(busy.path)."
       )
     }
+    let prepared = (try? String(contentsOf: dependencies, encoding: .utf8)) == context
+    if present(dependencies) { try fm.removeItem(at: dependencies) }
     let ready = (try? String(contentsOf: receipt, encoding: .utf8)) == context && present(root)
     if present(receipt) { try fm.removeItem(at: receipt) }
     let active = ready ? read(current) : nil
     if present(current) { try fm.removeItem(at: current) }
     guard ready else {
-      if present(root) { try fm.removeItem(at: root) }
+      if !prepared && present(root) { try fm.removeItem(at: root) }
       return try recover("no compatible build")
     }
     guard let active else { return ("incremental", "rolling state") }
@@ -198,11 +249,12 @@ struct CodevisorStore {
     if active.key == key { return ("incremental", "exact snapshot") }
     try directory(stored)
     let list = try all()
+    let pending = try pendingRetry()
     let desired =
-      list.first(where: { $0.key == key })
+      pending ?? list.first(where: { $0.key == key })
       ?? (active.worktree == agent ? nil : list.first(where: { $0.worktree == agent }))
     if let desired {
-      let saved = state(desired.key)
+      let saved = pending == nil ? state(desired.key) : privateSlot
       if (try? signature(saved)) == desired.integrity {
         let destination = state(active.key)
         if present(destination) { try fm.removeItem(at: destination) }
@@ -210,6 +262,7 @@ struct CodevisorStore {
         try json(active).write(to: destination.item("ready.json"), options: .atomic)
         try moveParts(from: saved, to: build)
         try fm.removeItem(at: saved)
+        if pending != nil { return ("incremental", "private retry") }
         return ("incremental", desired.key == key ? "exact snapshot" : "resumed worktree")
       }
       try fm.removeItem(at: saved)
@@ -224,6 +277,7 @@ struct CodevisorStore {
   }
 
   func finish() throws {
+    if read(retry)?.worktree == agent { try fm.removeItem(at: privateSlot) }
     if let seal = try? signature(build) {
       let info = Record(
         key: key, worktree: agent, context: context, finished: Date().timeIntervalSince1970,

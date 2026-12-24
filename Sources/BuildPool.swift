@@ -268,6 +268,13 @@ struct BuildPool {
         if status == 0 {
           try? Data((job.key + ":" + lane.name).utf8).write(to: exact, options: .atomic)
           try? Data(lane.name.utf8).write(to: preferred, options: .atomic)
+        } else if status == 1 {
+          let store = CodevisorStore(
+            lane: lane.dir, context: job.context, key: job.key, agent: agent, keep: request.keep)
+          // Only the owner's routing hint. No successful action is published.
+          if store.hasPrivateRetry {
+            try? Data(lane.name.utf8).write(to: preferred, options: .atomic)
+          }
         }
         return status
       }

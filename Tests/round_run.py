@@ -26,6 +26,7 @@ def env_for(folder):
         PECKISH_BUDGET="14",
         PECKISH_JOBS="7",
         PECKISH_KEEP="16",
+        PECKISH_MIN_FREE_GIB="16",
         PECKISH_LOCATION="auto",
     )
 

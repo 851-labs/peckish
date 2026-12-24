@@ -142,6 +142,8 @@ class Trial:
             "cpus": 14,
             "workers": 2,
             "jobs": "native" if self.control else 7,
+            "keep_per_worker": None if self.control else 16,
+            "minimum_free_gib": None if self.control else 16,
             "wave_width": self.group if self.layout == "waves" else 20,
             "versions": versions(),
             "start": time.time(),

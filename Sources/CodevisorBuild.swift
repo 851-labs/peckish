@@ -209,9 +209,16 @@ struct CodevisorBuild {
       }
       let root = store?.root ?? repo.root
       let graph = TaskGraph()
+      // Each branch writes one flag. Read them only after the queue joins.
+      var stylePassed = request.testOnly
+      var failedTests = false
       var end = ["swift"]
       if !request.testOnly {
-        try graph.add("style") { try self.style() }
+        try graph.add("style") {
+          let result = try self.style()
+          stylePassed = result == 0
+          return result
+        }
         end.append("style")
       }
       try graph.add("prepare") {
@@ -246,7 +253,9 @@ struct CodevisorBuild {
         }
         if self.request.verbose { args.append("-v") }
         if let store { try Data(String(getpid()).utf8).write(to: store.busy, options: .atomic) }
-        let code = try runBuild(args, in: root, via: "/usr/bin/env", requireTestRun: true)
+        let code = try runBuild(
+          args, in: root, via: "/usr/bin/env", requireTestRun: true,
+          testFailure: store == nil ? nil : { failedTests = true })
         if code < 128, let store { try FileManager.default.removeItem(at: store.busy) }
         return code
       }
@@ -262,6 +271,16 @@ struct CodevisorBuild {
         }
       }
       let code = try graph.run(parallelism: min(2, scheduler.capacity))
+      if code == 1, stylePassed, failedTests, let store, let source = job.source {
+        do {
+          try requireActiveBuild()
+          try validateSubmission()
+          try source.verifyCurrent()
+          try store.retainPrivateRetry()
+        } catch {
+          note("[peckish] Dropping failed test build · \(error)")
+        }
+      }
       note(
         "[peckish] Codevisor done · worker \(timeMS()-started) ms · total \(timeMS()) ms · exit \(code)"
       )
